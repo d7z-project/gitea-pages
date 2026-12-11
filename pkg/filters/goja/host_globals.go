@@ -14,6 +14,7 @@ import (
 	"gopkg.d7z.net/gitea-pages/pkg/core"
 	"gopkg.d7z.net/middleware/kv"
 	"gopkg.d7z.net/middleware/subscribe"
+	mwutils "gopkg.d7z.net/middleware/utils"
 )
 
 const defaultEventPendingLimit = 256
@@ -471,6 +472,9 @@ func authIdentityMap(identity *core.AuthIdentity) any {
 func kvResult(db kv.KV) func(ctx core.FilterContext, jsCtx *goja.Runtime, group ...string) (goja.Value, error) {
 	return func(ctx core.FilterContext, jsCtx *goja.Runtime, group ...string) (goja.Value, error) {
 		if len(group) == 0 {
+			return goja.Undefined(), errors.New("invalid group")
+		}
+		if _, err := mwutils.NormalizeChild(group...); err != nil {
 			return goja.Undefined(), errors.New("invalid group")
 		}
 		db := db.Child(group...)

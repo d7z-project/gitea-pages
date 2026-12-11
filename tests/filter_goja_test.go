@@ -334,7 +334,7 @@ serve(async function() {
   const reader = storage.openReadable("docs/stream.txt", { offset: 2 })
   const streamed = await reader.read({ size: 8 })
   await reader.close()
-  const nested = storage.child("nested")
+  const nested = storage.child().child("nested")
   await nested.writeFile("c.txt", "c", { mkdir: true })
   await storage.copyFile("docs/a.txt", "docs/copy.txt")
   await storage.rename("docs/copy.txt", "docs/final.txt")
@@ -425,19 +425,22 @@ serve(async function() {
   } catch (err) {
     errors.push(String(err))
   }
-  try {
-    storage.child("..").writeFileSync("x.txt", "blocked")
-  } catch (err) {
-    errors.push(String(err))
-  }
-  return Response.json({ errors })
+  const rejected = ["", "/team", "team//a", "../team"].map(function(path) {
+    try {
+      storage.child(path)
+      return false
+    } catch (err) {
+      return String(err).includes("storage: invalid child path")
+    }
+  })
+  return Response.json({ readRejected: errors.length === 1, rejected })
 })
 `, "api/v1/**")
 	defer server.Close()
 
 	data, _, err := server.OpenFile("https://org1.example.com/repo1/api/v1/escape")
 	assert.NoError(t, err)
-	assert.Contains(t, string(data), "storage: invalid child path")
+	assert.JSONEq(t, `{"readRejected":true,"rejected":[true,true,true,true]}`, string(data))
 }
 
 func Test_GoJa_StorageRemoveAndExists(t *testing.T) {
@@ -630,6 +633,14 @@ func Test_GoJa_KVUsesUserDBWhenConfigured(t *testing.T) {
 	server.AddFile("org1/repo1/gh-pages/index.html", "hello world")
 	server.AddFile("org1/repo1/gh-pages/index.js", `
 serve(async function() {
+  for (const group of ["", "/team", "team//a", "../team"]) {
+    try {
+      kv.repo(group)
+      return new Response("invalid group accepted")
+    } catch (err) {
+      if (!String(err).includes("invalid group")) throw err
+    }
+  }
   const store = kv.repo("group")
   store.set("key", "value")
   return new Response(store.get("key"))

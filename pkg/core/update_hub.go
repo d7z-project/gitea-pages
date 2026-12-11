@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"gopkg.d7z.net/middleware/subscribe"
+	mwutils "gopkg.d7z.net/middleware/utils"
 )
 
 type RepoUpdateHub struct {
@@ -46,12 +47,18 @@ func (h *RepoUpdateHub) PublishUpdate(ctx context.Context, owner, repo, commitID
 	if h == nil || h.event == nil {
 		return nil
 	}
+	if _, err := mwutils.NormalizeChild(owner, repo); err != nil {
+		return err
+	}
 	return h.event.Child("system", owner, repo).Publish(ctx, "_update", commitID)
 }
 
 func (h *RepoUpdateHub) Attach(owner, repo, commitID, requestID string, kill func()) (func(), error) {
 	if h == nil || h.event == nil || kill == nil {
 		return func() {}, nil
+	}
+	if _, err := mwutils.NormalizeChild(owner, repo); err != nil {
+		return nil, err
 	}
 	key := fmt.Sprintf("%s/%s", owner, repo)
 

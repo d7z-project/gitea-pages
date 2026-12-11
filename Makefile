@@ -53,12 +53,12 @@ releases:
 
 .PHONY: lint
 lint:
-	@(test -f "$(GOPATH)/bin/golangci-lint" || go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.6.0) && \
+	@(test -f "$(GOPATH)/bin/golangci-lint" || go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0) && \
 	"$(GOPATH)/bin/golangci-lint" run -c .golangci.yml
 
 .PHONY: lint-fix
 lint-fix:
-	@(test -f "$(GOPATH)/bin/golangci-lint" || go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.6.0) && \
+	@(test -f "$(GOPATH)/bin/golangci-lint" || go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0) && \
 	"$(GOPATH)/bin/golangci-lint" run -c .golangci.yml --fix
 
 .PHONY: push

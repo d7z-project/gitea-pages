@@ -415,7 +415,8 @@ declare global {
      */
     interface StorageNamespace {
         /**
-         * Creates a child namespace rooted under the given sub-path.
+         * Opens a relative child namespace. With no arguments, keeps the current
+         * namespace. Throws for empty arguments or invalid path segments.
          */
         child(...paths: string[]): StorageNamespace;
         /**
@@ -550,7 +551,9 @@ declare global {
      * Access to org-scoped and repo-scoped KV namespaces.
      */
     interface KVSystem {
+        /** Opens a repo namespace. Requires at least one valid relative group path. */
         repo(...group: string[]): KVOps;
+        /** Opens an org namespace. Requires at least one valid relative group path. */
         org(...group: string[]): KVOps;
     }
 

@@ -11,9 +11,9 @@ import (
 
 	"github.com/alecthomas/units"
 	"github.com/pkg/errors"
+	"go.yaml.in/yaml/v3"
 	"gopkg.d7z.net/gitea-pages/pkg/core"
 	"gopkg.d7z.net/gitea-pages/pkg/utils"
-	"gopkg.in/yaml.v3"
 )
 
 //go:embed errors.html.tmpl

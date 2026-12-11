@@ -22,6 +22,7 @@ import (
 	mwstorage "gopkg.d7z.net/middleware/storage"
 	"gopkg.d7z.net/middleware/subscribe"
 	"gopkg.d7z.net/middleware/tools"
+	mwutils "gopkg.d7z.net/middleware/utils"
 )
 
 var portExp = regexp.MustCompile(`:\d+$`)
@@ -34,7 +35,7 @@ type Server struct {
 	filterMgr    map[string]core.FilterInstance
 	trustedProxy *core.TrustedProxyPolicy
 
-	globCache *lru.Cache[string, glob.Glob]
+	globCache *lru.Cache[string, *glob.Pattern]
 
 	cacheBlob    cache.Cache
 	cacheBlobTTL time.Duration
@@ -193,7 +194,7 @@ func NewPageServer(
 
 	alias := core.NewDomainAlias(db.Child("config", "alias"))
 	updateHub := core.NewRepoUpdateHub(cfg.event)
-	globCache, err := lru.New[string, glob.Glob](512)
+	globCache, err := lru.New[string, *glob.Pattern](512)
 	if err != nil {
 		return nil, err
 	}
@@ -317,6 +318,9 @@ func (s *Server) servePage(writer http.ResponseWriter, request *http.Request, me
 		if authErr != nil || !allowed {
 			return authErr
 		}
+	}
+	if _, err := mwutils.NormalizeChild(meta.Owner, meta.Repo, meta.CommitID); err != nil {
+		return fmt.Errorf("invalid page namespace: %w", err)
 	}
 	writer.Header().Set("X-Page-ID", meta.CommitID)
 	cancelCtx, cancelFunc := context.WithCancel(request.Context())

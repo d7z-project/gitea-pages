@@ -12,6 +12,7 @@ import (
 	"github.com/dop251/goja_nodejs/eventloop"
 	"github.com/spf13/afero"
 	mwstorage "gopkg.d7z.net/middleware/storage"
+	mwutils "gopkg.d7z.net/middleware/utils"
 )
 
 const timeLayoutRFC3339Milli = "2006-01-02T15:04:05.000Z07:00"
@@ -59,12 +60,15 @@ type storageRmOptions struct {
 func newStorageAPI(vm *goja.Runtime, loop *eventloop.EventLoop, runtime *runtimeState, closers *Closers, store mwstorage.Storage) *goja.Object {
 	obj := vm.NewObject()
 
-	_ = obj.Set("child", func(args ...goja.Value) goja.Value {
+	_ = obj.Set("child", func(args ...goja.Value) (goja.Value, error) {
 		parts := make([]string, 0, len(args))
 		for _, arg := range args {
 			parts = append(parts, arg.String())
 		}
-		return newStorageAPI(vm, loop, runtime, closers, store.Child(parts...))
+		if _, err := mwutils.NormalizeChild(parts...); err != nil {
+			return nil, mwstorage.ErrInvalidPath
+		}
+		return newStorageAPI(vm, loop, runtime, closers, store.Child(parts...)), nil
 	})
 
 	_ = obj.Set("openReadable", func(targetValue, optionsValue goja.Value) (*goja.Object, error) {

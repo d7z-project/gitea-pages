@@ -1,5 +1,5 @@
 serve(async function(request) {
-    const db = kv.repo("self");
+    const db = kv.repo("self", "visits");
     const pathname = new URL(request.url).pathname;
 
     if (pathname.endsWith("/put")) {

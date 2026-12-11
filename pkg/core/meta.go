@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/gobwas/glob"
+	"go.yaml.in/yaml/v3"
 	"gopkg.d7z.net/middleware/kv"
 	"gopkg.d7z.net/middleware/tools"
-	"gopkg.in/yaml.v3"
 
 	"github.com/pkg/errors"
 )

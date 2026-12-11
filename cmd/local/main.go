@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/pkg/errors"
+	"go.yaml.in/yaml/v3"
 	"gopkg.d7z.net/gitea-pages/pkg"
 	"gopkg.d7z.net/gitea-pages/pkg/core"
 	"gopkg.d7z.net/gitea-pages/pkg/providers"
@@ -19,7 +20,6 @@ import (
 	"gopkg.d7z.net/middleware/kv"
 	"gopkg.d7z.net/middleware/storage"
 	"gopkg.d7z.net/middleware/subscribe"
-	"gopkg.in/yaml.v3"
 )
 
 var (
