@@ -1,0 +1,14 @@
+{
+  "name": "@d7z-project/gitea-pages",
+  "version": "0.0.3",
+  "types": "globals.d.ts",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/d7z-project/gitea-pages.git",
+    "directory": "typescript"
+  },
+  "private": false,
+  "files": [
+    "globals.d.ts"
+  ]
+}

@@ -1,0 +1,11 @@
+version: 1
+services:
+  policies:
+    runtime: goja
+    entry: app/main.js
+routes:
+  - path: /actions
+    service: policies
+  - path: /
+    static:
+      root: public

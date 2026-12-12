@@ -1,0 +1,13 @@
+version: 1
+services:
+  main:
+    runtime: goja
+    entry: app/index.js
+routes:
+  - path: /get
+    service: main
+  - path: /put
+    service: main
+  - path: /
+    static:
+      root: public

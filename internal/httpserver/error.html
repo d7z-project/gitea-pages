@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Status}} {{.Title}} · Gitea Pages</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { max-width: 42rem; margin: 12vh auto; padding: 0 1.25rem; line-height: 1.5; overflow-wrap: anywhere; }
+    h1 { font-size: clamp(1.6rem, 5vw, 2rem); line-height: 1.2; }
+    footer { margin-top: 2rem; border-top: 1px solid GrayText; padding-top: 1rem; font-size: .9rem; }
+    code { display: block; font-size: .875rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>{{.Status}} {{.Title}}</h1>
+    {{if and .Message (ne .Message .Title)}}<p>{{.Message}}</p>{{end}}
+  </main>
+  {{if .RequestID}}<footer>Request ID <code>{{.RequestID}}</code></footer>{{end}}
+</body>
+</html>

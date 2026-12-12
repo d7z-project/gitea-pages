@@ -1,6 +1,5 @@
-- 对 `pkg/filters` 的改动要注意更新 `examples`, 添加/修改/删除 案例
-- 在 `pkg/filters/goja` 中修改了 api 要在 global-types 中更新，函数要加上简短注释, 新增 goja 的 api 时先参考现有代码使用现有的可用的公共封装函数
-- 编写代码时注意清理大块的重复代码，不要封装过多单次使用的小函数，清理已经没作用的测试，优化大的代码块结构
-- NewPageServer的设计更新要注意适当更新 cmd/server , cmd/local 和 tests/core/dummy.go 
-- 各个 filter 在 tests/ 下添加测试，命名为 filter_<filter_name>_...._test.go
-- 如果要提交代码 先执行 make fmt 和 make lint 格式化代码和清理;提交消息格式为 `提交的类型(模块): 说明`, 其中模块为可选,最终示例格式 : `feat(core): add something`
+- 修改 `internal/script/goja` 的脚本 API 时，同步更新 `typescript/globals.d.ts` 的类型和简短注释，优先复用现有宿主封装。
+- 修改示例行为时同步更新 `examples/js` 或 `examples/static` 中对应的站点。覆盖多个组件的集成测试放到 `internal/integration`，单元测试与实现同目录。
+- 调整应用装配时同步检查 `cmd/gitea-pages`、`cmd/pages-preview` 和 `internal/integration/fixture_test.go`。
+- 清理重复逻辑和失效测试，避免过多只用一次的小函数。
+- 提交前执行 `make fmt` 和 `make lint`，提交消息示例为 `feat(app): add something`，模块可省略。

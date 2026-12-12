@@ -1,0 +1,5 @@
+const app = http.router()
+app.get("/legacy", request => http.redirect(new URL("./welcome", request.url).pathname))
+app.all("/admin", () => http.error(403, "Restricted"))
+app.get("/welcome", async () => http.html(await fs.readText("app/welcome.html")))
+serve(app)

@@ -3,11 +3,11 @@ name: NPM Publish
 on:
   push:
     paths:
-      - 'global-types/**'
+      - 'typescript/**'
       - '.github/workflows/npm-publish.yml'
 
 jobs:
-  publish-global-types:
+  publish-types:
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -31,5 +31,8 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
           package-manager-cache: false
 
-      - name: Publish global-types package
-        run: make push
+      - name: Check TypeScript declarations
+        run: make check-types
+
+      - name: Publish TypeScript declarations
+        run: make publish-types

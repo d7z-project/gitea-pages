@@ -1,68 +1,73 @@
-GOPATH := $(shell go env GOPATH)
+GOLANGCI_LINT := $(shell go env GOPATH)/bin/golangci-lint
 GOARCH ?= $(shell go env GOARCH)
 GOOS ?= $(shell go env GOOS)
 NPM ?= npm
 NPM_DIST_TAG ?= dev
-GLOBAL_TYPES_DIR := global-types
-
+TYPESCRIPT_DIR := typescript
 
 ifeq ($(GOOS),windows)
-GO_SERVER_NAME := gitea-pages.exe
-GO_LOCAL_NAME := local-server.exe
-else
-GO_SERVER_NAME := gitea-pages
-GO_LOCAL_NAME := local-server
+GO_BINARY_SUFFIX := .exe
 endif
 
-fmt:
-	@(test -f "$(GOPATH)/bin/gofumpt" || go install mvdan.cc/gofumpt@latest) && \
-	"$(GOPATH)/bin/gofumpt" -l -w .
+SERVER_BINARY := gitea-pages$(GO_BINARY_SUFFIX)
+PREVIEW_BINARY := pages-preview$(GO_BINARY_SUFFIX)
+GO_BUILD := CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"
+GO_SOURCES := $(shell find cmd internal -type f \( -name '*.go' -o -name '*.html' \))
+EXAMPLE_ROOTS := $(wildcard examples/js/*/.pages.yaml examples/static/*/.pages.yaml examples/static/*/index.html)
+EXAMPLE_DIRS := $(patsubst %/,%,$(sort $(dir $(EXAMPLE_ROOTS))))
+EXAMPLE_FILES := $(shell find $(EXAMPLE_DIRS) -type f \( -name '.pages.yaml' -o -name '*.js' \
+	-o -name '*.html' -o -name '*.css' -o -name '*.txt' \) | sort)
+RELEASE_FILES := LICENSE LICENSES/MIT.txt README.md README_zh.md configs/gitea-pages.example.yaml \
+	typescript/globals.d.ts examples/README.md examples/js/README.md $(EXAMPLE_FILES)
 
+.PHONY: fmt lint lint-fix
+fmt: $(GOLANGCI_LINT)
+	@"$<" fmt ./...
+
+lint-fix: LINT_FLAGS := --fix
+lint lint-fix: $(GOLANGCI_LINT)
+	@"$<" run $(LINT_FLAGS) ./...
+
+$(GOLANGCI_LINT):
+	@GOBIN="$(dir $@)" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 
 .PHONY: release
 release: dist/gitea-pages-$(GOOS)-$(GOARCH).tar.gz
 
-dist/gitea-pages-$(GOOS)-$(GOARCH).tar.gz:  $(shell find . -type f -name "*.go" ) go.mod go.sum
-	@echo Compile $@ via $(GO_SERVER_NAME) && \
-	mkdir -p dist && \
-	rm -f dist/$(GO_SERVER_NAME) && \
-	GOOS=$(GOOS) GOARCH=$(GOARCH) CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/$(GO_SERVER_NAME) ./cmd/server && \
-	GOOS=$(GOOS) GOARCH=$(GOARCH) CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/$(GO_LOCAL_NAME) ./cmd/local && \
-	cd dist && \
-	tar zcf gitea-pages-$(GOOS)-$(GOARCH).tar.gz $(GO_SERVER_NAME) $(GO_LOCAL_NAME) ../LICENSE ../config.yaml ../cmd/server/errors.html.tmpl ../README.md ../README_*.md && \
-	rm -f $(GO_SERVER_NAME) $(GO_LOCAL_NAME)
+dist/gitea-pages-$(GOOS)-$(GOARCH).tar.gz: $(GO_SOURCES) $(RELEASE_FILES) Makefile go.mod go.sum
+	@mkdir -p dist
+	@GOOS=$(GOOS) GOARCH=$(GOARCH) $(GO_BUILD) -o dist/$(SERVER_BINARY) ./cmd/gitea-pages
+	@GOOS=$(GOOS) GOARCH=$(GOARCH) $(GO_BUILD) -o dist/$(PREVIEW_BINARY) ./cmd/pages-preview
+	@tar -czf $@ -C dist $(SERVER_BINARY) $(PREVIEW_BINARY) -C .. $(RELEASE_FILES)
+	@rm -f dist/$(SERVER_BINARY) dist/$(PREVIEW_BINARY)
 
-gitea-pages: $(shell find . -type f -name "*.go" ) go.mod go.sum
-	@CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $@ ./cmd/server
+$(SERVER_BINARY): $(GO_SOURCES) go.mod go.sum
+	@$(GO_BUILD) -o $@ ./cmd/gitea-pages
+
+$(PREVIEW_BINARY): $(GO_SOURCES) go.mod go.sum
+	@$(GO_BUILD) -o $@ ./cmd/pages-preview
 
 .PHONY: debug
-debug: gitea-pages
-	@./gitea-pages -conf config-local.yaml -debug
+debug: $(SERVER_BINARY)
+	@./$(SERVER_BINARY) -config configs/gitea-pages.local.yaml
 
 .PHONY: test
 test:
-	@go test -v -coverprofile=coverage.txt ./...
-
+	@go test -v -coverpkg=./... -coverprofile=coverage.txt ./...
 
 .PHONY: releases
 releases:
-	@make release GOOS=linux GOARCH=amd64 && \
-	make release GOOS=linux GOARCH=arm64 && \
-	make release GOOS=linux GOARCH=loong64 && \
-	make release GOOS=windows GOARCH=amd64
+	@$(MAKE) release GOOS=linux GOARCH=amd64
+	@$(MAKE) release GOOS=linux GOARCH=arm64
+	@$(MAKE) release GOOS=linux GOARCH=loong64
+	@$(MAKE) release GOOS=windows GOARCH=amd64
 
-.PHONY: lint
-lint:
-	@(test -f "$(GOPATH)/bin/golangci-lint" || go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0) && \
-	"$(GOPATH)/bin/golangci-lint" run -c .golangci.yml
+.PHONY: check-types
+check-types:
+	@"$(NPM)" exec --yes --package=typescript@5.9.3 -- tsc --strict --noEmit --lib es2022,webworker $(TYPESCRIPT_DIR)/globals.d.ts
 
-.PHONY: lint-fix
-lint-fix:
-	@(test -f "$(GOPATH)/bin/golangci-lint" || go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0) && \
-	"$(GOPATH)/bin/golangci-lint" run -c .golangci.yml --fix
-
-.PHONY: push
-push:
+.PHONY: publish-types
+publish-types:
 	@set -eu; \
 	if [ -n "$$(git status --porcelain)" ]; then \
 		echo "refuse to publish: git worktree is not clean" >&2; \
@@ -83,13 +88,15 @@ push:
 	fi; \
 	tmp_dir="$$(mktemp -d)"; \
 	trap 'rm -rf "$$tmp_dir"' EXIT INT TERM HUP; \
-	cp -R "$(GLOBAL_TYPES_DIR)"/. "$$tmp_dir"/; \
-	echo "publishing $(GLOBAL_TYPES_DIR) version $$version with dist-tag $(NPM_DIST_TAG)"; \
+	cp $(TYPESCRIPT_DIR)/package*.json $(TYPESCRIPT_DIR)/globals.d.ts "$$tmp_dir"/; \
+	echo "publishing $(TYPESCRIPT_DIR) version $$version with dist-tag $(NPM_DIST_TAG)"; \
 	cd "$$tmp_dir" && \
-		node -e 'const fs=require("fs"); const version=process.argv[1]; for (const file of ["package.json","package-lock.json"]) { if (!fs.existsSync(file)) continue; const data=JSON.parse(fs.readFileSync(file,"utf8")); data.version=version; if (data.packages && data.packages[""]) data.packages[""].version=version; fs.writeFileSync(file, JSON.stringify(data, null, 2)+"\n"); }' "$$version" && \
+		"$(NPM)" version --no-git-tag-version --allow-same-version "$$version" && \
 		"$(NPM)" publish --tag "$(NPM_DIST_TAG)" --access public
 
-EXAMPLE_DIRS := $(shell find examples -maxdepth 1 -type d ! -path "examples" | sort)
-.PHONY: $(EXAMPLE_DIRS)
-$(EXAMPLE_DIRS):
-	@go run ./cmd/local/main.go -path $@
+.PHONY: check-examples $(EXAMPLE_DIRS)
+check-examples: $(PREVIEW_BINARY)
+	@set -e; for dir in $(EXAMPLE_DIRS); do ./$(PREVIEW_BINARY) -check -dir "$$dir"; done
+
+$(EXAMPLE_DIRS): $(PREVIEW_BINARY)
+	@./$(PREVIEW_BINARY) -dir "$@"

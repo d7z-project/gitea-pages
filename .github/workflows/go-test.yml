@@ -1,15 +1,9 @@
 name: Go Test
 on:
   push:
-    branches: [ "main" ]
-    paths:
-      - '**.go'
-      - 'go.mod'
+    branches: [main, v2]
   pull_request:
-    branches: [ "main" ]
-    paths:
-      - '**.go'
-      - 'go.mod'
+    branches: [main, v2]
 
 jobs:
   test:
@@ -24,11 +18,14 @@ jobs:
         with:
           go-version: '1.27'
 
-      - name: Install dependencies
-        run: go mod download
+      - name: Set up Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
 
-      - name: Run tests with coverage
-        run: make test lint
+      - name: Check Go, examples and TypeScript declarations
+        run: make test lint check-examples check-types
 
       - uses: codecov/codecov-action@v7.1.1
         with:

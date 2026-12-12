@@ -1,4 +1,0 @@
-routes:
-  - path: "event"
-    js:
-      exec: "event.js"

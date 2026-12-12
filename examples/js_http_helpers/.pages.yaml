@@ -1,4 +1,0 @@
-routes:
-  - path: "helpers,helpers/**"
-    js:
-      exec: "index.js"

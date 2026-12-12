@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WebSocket broadcasts</title>
+    <style>
+        :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+        body { margin: 0; padding: 1.5rem 1rem; }
+        main { max-width: 42rem; margin: auto; }
+        h1 { font-size: clamp(1.6rem, 5vw, 2.2rem); margin: 0 0 .75rem; }
+        p { line-height: 1.5; overflow-wrap: anywhere; }
+        #status { font-size: .95rem; font-weight: 600; }
+        button { cursor: pointer; }
+        button:disabled { cursor: default; }
+        form { display: grid; gap: .5rem; margin: 1rem 0; }
+        .controls { display: flex; min-width: 0; gap: .5rem; }
+        input, button { box-sizing: border-box; min-height: 2.75rem; padding: .5rem .75rem; border: 1px solid GrayText; border-radius: .4rem; font: inherit; }
+        input { flex: 1; min-width: 0; }
+        @media (max-width: 30rem) {
+            #connection .controls { display: grid; grid-template-columns: repeat(2, 1fr); }
+            #name { grid-column: 1 / -1; }
+        }
+        pre {
+            min-height: 8rem;
+            max-height: 19rem;
+            line-height: 1.55;
+            overflow: auto;
+            padding: 1rem;
+            background: color-mix(in srgb, CanvasText 4%, Canvas);
+            border: 1px solid color-mix(in srgb, CanvasText 22%, Canvas);
+            border-radius: .5rem;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+    </style>
+</head>
+<body>
+<main>
+    <h1>WebSocket broadcasts</h1>
+    <p>Open two tabs and connect in both. Send a few messages to see the broadcasts arrive one second apart.</p>
+    <form id="connection">
+        <label for="name">Name</label>
+        <div class="controls">
+            <input id="name" required>
+            <button id="connect" type="submit">Connect</button>
+            <button id="disconnect" type="button" disabled>Disconnect</button>
+        </div>
+    </form>
+    <p id="status" role="status">Disconnected</p>
+    <form id="send-form">
+        <label for="message">Message</label>
+        <div class="controls">
+            <input id="message" required disabled>
+            <button id="send" type="submit" disabled>Send</button>
+        </div>
+    </form>
+    <pre id="messages" role="log" aria-label="Messages" tabindex="0"></pre>
+</main>
+<script>
+    const connect = document.getElementById("connect");
+    const disconnect = document.getElementById("disconnect");
+    const input = document.getElementById("message");
+    const send = document.getElementById("send");
+    const status = document.getElementById("status");
+    const messages = document.getElementById("messages");
+    const log = [];
+    let socket;
+
+    const nameInput = document.getElementById("name");
+    nameInput.value = String(Math.floor(1000 + Math.random() * 9000));
+
+    function append(message) {
+        log.push(message);
+        if (log.length > 100) log.shift();
+        messages.textContent = log.join("\n");
+        messages.scrollTop = messages.scrollHeight;
+    }
+
+    document.getElementById("connection").addEventListener("submit", event => {
+        event.preventDefault();
+        if (socket) return;
+        const name = nameInput.value.trim();
+        if (!name) return;
+        const connection = new WebSocket(`./event?name=${encodeURIComponent(name)}`);
+        nameInput.disabled = true;
+        socket = connection;
+        status.textContent = "Connecting…";
+        connect.disabled = true;
+        disconnect.disabled = false;
+
+        connection.onopen = () => {
+            status.textContent = "Connected";
+            input.disabled = send.disabled = false;
+            input.focus();
+        };
+        connection.onmessage = event => {
+            try {
+                const message = JSON.parse(event.data);
+                append(`[${message.name}] ${message.data}`);
+            } catch {
+                append(`[raw] ${event.data}`);
+            }
+        };
+        let failed = false;
+        connection.onerror = () => {
+            failed = true;
+            status.textContent = "Connection error";
+        };
+        connection.onclose = () => {
+            socket = undefined;
+            status.textContent = failed ? "Connection error" : "Disconnected";
+            connect.disabled = false;
+            disconnect.disabled = input.disabled = send.disabled = true;
+            nameInput.disabled = false;
+        };
+    });
+
+    disconnect.addEventListener("click", () => {
+        socket?.close();
+        status.textContent = "Disconnecting…";
+        disconnect.disabled = input.disabled = send.disabled = true;
+    });
+
+    document.getElementById("send-form").addEventListener("submit", event => {
+        event.preventDefault();
+        const message = input.value.trim();
+        if (!message || socket?.readyState !== WebSocket.OPEN) return;
+        socket.send(message);
+        input.value = "";
+        input.focus();
+    });
+</script>
+</body>
+</html>

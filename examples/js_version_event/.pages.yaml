@@ -1,4 +1,0 @@
-routes:
-  - path: "version/**"
-    js:
-      exec: "index.js"

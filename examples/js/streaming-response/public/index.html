@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Streaming response</title>
+    <style>
+        :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+        body { margin: 0; padding: 1.5rem 1rem; }
+        main { max-width: 42rem; margin: auto; }
+        h1 { font-size: clamp(1.6rem, 5vw, 2.2rem); margin: 0 0 .75rem; }
+        p { line-height: 1.5; overflow-wrap: anywhere; }
+        #status { font-size: .95rem; font-weight: 600; }
+        button:disabled { cursor: default; }
+        .controls { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+        button { cursor: pointer; min-height: 2.75rem; padding: .5rem .75rem; border: 1px solid GrayText; border-radius: .4rem; font: inherit; }
+        @media (max-width: 22rem) {
+            .controls { flex-direction: column; align-items: stretch; text-align: center; }
+        }
+        pre {
+            min-height: 8rem;
+            max-height: 19rem;
+            line-height: 1.55;
+            overflow: auto;
+            padding: 1rem;
+            background: color-mix(in srgb, CanvasText 4%, Canvas);
+            border: 1px solid color-mix(in srgb, CanvasText 22%, Canvas);
+            border-radius: .5rem;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+    </style>
+</head>
+<body>
+<main>
+    <h1>Streaming response</h1>
+    <p>The server flushes each of three text chunks one second apart.</p>
+    <div class="controls">
+        <button id="start" type="button">Start stream</button>
+        <a href="./stream">Open raw response</a>
+    </div>
+    <p id="status" role="status"></p>
+    <pre id="chunks" aria-label="Response body" tabindex="0"></pre>
+</main>
+<script>
+    const start = document.getElementById("start");
+    const status = document.getElementById("status");
+    const chunks = document.getElementById("chunks");
+
+    start.addEventListener("click", async () => {
+        start.disabled = true;
+        status.textContent = "Receiving…";
+        chunks.textContent = "";
+        try {
+            const response = await fetch("./stream");
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const stream = response.body.pipeThrough(new TextDecoderStream());
+            for await (const chunk of stream) chunks.textContent += chunk;
+            status.textContent = "Stream complete";
+        } catch (error) {
+            status.textContent = `Stream failed (${error.message}).`;
+        } finally {
+            start.disabled = false;
+        }
+    });
+</script>
+</body>
+</html>

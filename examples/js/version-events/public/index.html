@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Version events</title>
+    <style>
+        :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+        body { margin: 0; padding: 1.5rem 1rem; }
+        main { max-width: 42rem; margin: auto; }
+        h1 { font-size: clamp(1.6rem, 5vw, 2.2rem); margin: 0 0 .75rem; }
+        p { line-height: 1.5; overflow-wrap: anywhere; }
+        #status { font-size: .95rem; font-weight: 600; }
+        button { cursor: pointer; }
+        button:disabled { cursor: default; }
+        form { display: grid; gap: .5rem; margin: 1rem 0; }
+        .controls { display: flex; min-width: 0; gap: .5rem; }
+        input, button { box-sizing: border-box; min-height: 2.75rem; padding: .5rem .75rem; border: 1px solid GrayText; border-radius: .4rem; font: inherit; }
+        input { flex: 1; min-width: 0; }
+        pre {
+            min-height: 8rem;
+            max-height: 19rem;
+            line-height: 1.55;
+            overflow: auto;
+            padding: 1rem;
+            background: color-mix(in srgb, CanvasText 4%, Canvas);
+            border: 1px solid color-mix(in srgb, CanvasText 22%, Canvas);
+            border-radius: .5rem;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+    </style>
+</head>
+<body>
+<main>
+    <h1>Version events</h1>
+    <p>Publish messages to the current artifact version. Connected tabs receive broadcasts one second apart.</p>
+    <p id="status" role="status">Connecting…</p>
+    <form id="publish-form">
+        <label for="message">Message</label>
+        <div class="controls">
+            <input id="message" name="message" value="hello version event" required>
+            <button type="submit" disabled>Publish</button>
+        </div>
+    </form>
+    <p id="publish-status" role="status"></p>
+    <pre id="messages" role="log" aria-label="Version events" tabindex="0"></pre>
+</main>
+<script>
+    const status = document.getElementById("status");
+    const publishStatus = document.getElementById("publish-status");
+    const messages = document.getElementById("messages");
+    const form = document.getElementById("publish-form");
+    const input = document.getElementById("message");
+    const publish = form.querySelector("button");
+    const source = new EventSource("./version/stream");
+    const log = [];
+    let pending = false;
+
+    source.onopen = () => {
+        status.textContent = "Connected";
+        publish.disabled = pending;
+    };
+    source.onerror = () => {
+        status.textContent = source.readyState === EventSource.CLOSED ? "Stream closed" : "Reconnecting…";
+        publish.disabled = true;
+    };
+    source.onmessage = event => {
+        const { message, version, at } = JSON.parse(event.data);
+        log.push(`[${version}] ${at} ${message}`);
+        if (log.length > 100) log.shift();
+        messages.textContent = log.join("\n");
+        messages.scrollTop = messages.scrollHeight;
+    };
+
+    form.addEventListener("submit", async event => {
+        event.preventDefault();
+        const draft = input.value;
+        const message = draft.trim();
+        if (!message || pending || source.readyState !== EventSource.OPEN) return;
+
+        pending = publish.disabled = true;
+        publishStatus.textContent = "";
+        try {
+            const response = await fetch("./version/publish", {
+                method: "POST",
+                body: new URLSearchParams({ message }),
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            if (input.value === draft) input.value = "";
+        } catch (error) {
+            publishStatus.textContent = `Publish failed (${error.message}).`;
+        } finally {
+            pending = false;
+            publish.disabled = source.readyState !== EventSource.OPEN;
+        }
+    });
+</script>
+</body>
+</html>

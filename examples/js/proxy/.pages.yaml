@@ -1,0 +1,11 @@
+version: 1
+services:
+  proxy:
+    runtime: goja
+    entry: app/main.js
+routes:
+  - path: /upstream
+    service: proxy
+  - path: /
+    static:
+      root: public

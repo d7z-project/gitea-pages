@@ -1,0 +1,122 @@
+# Gitea Pages v2 生产配置
+# 复制为 configs/gitea-pages.local.yaml，填入部署地址和实例令牌文件。
+# 数据目录、令牌文件和错误模板的相对路径均以此配置文件所在目录为基准。
+# 配置文件上限为 1 MiB。字节数用整数，时间用 Go 时长格式（5s、30s、24h）。
+# 限额和时长为 0 时使用默认值，负值会导致启动失败。
+
+server:
+  # 访客 HTTP 监听地址。HTTPS 和自定义域名的 TLS 由反向代理处理。
+  listen: "127.0.0.1:8080"
+
+  # /live、/ready、/status 仅允许监听回环地址。留空关闭。
+  admin_listen: "127.0.0.1:8081"
+
+  # 可采信转发报头的直接代理 IP 或 CIDR。空列表表示不采信转发报头。
+  # 反代与 Pages 同机时，可按实际代理出口填写 ["127.0.0.1", "::1"]。
+  trusted_proxies: []
+
+  # 脚本请求体上限，默认 16 MiB。
+  max_request_body_bytes: 16777216
+
+  # 普通换版时允许旧请求及长连接排空的时长，默认 30 秒。
+  drain_timeout: "30s"
+
+  # Pages 生成的 HTTP 错误共用这一个 HTML 模板。留空使用内置模板。
+  # 可填 "templates/error.html"。站点的 not_found 和脚本返回的响应保留原内容。
+  # 模板可使用 .Status、.Title、.Message、.Path、.RequestID。
+  # 启动时读取并解析模板，文件读取或语法错误会阻止启动。
+  error_page: ""
+
+  # 公开静态文件的进程内 LRU。TTL 从载入时计算，内存缓存定期清理。
+  static_cache:
+    max_entries: 4096
+    max_bytes: 67108864       # 64 MiB
+    max_file_bytes: 262144    # 256 KiB，较大的文件直接从磁盘读取
+    ttl: "10m"
+
+data:
+  # 必填。每个实例使用自己的本地目录，保存同步进度、发布结果、制品和临时文件。
+  directory: "/var/lib/gitea-pages"
+
+  # 站点发布存储上限，按文件字节计算，含已安装制品、排空版本和下载/解压临时文件。
+  # 状态库与脚本持久数据由各自的存储后端管理。换版需要容纳旧版和候选版。
+  max_release_storage_bytes: 10737418240 # 10 GiB
+
+gitea:
+  # 必填。Gitea 数据源的固定名称，用于区分脚本的 KV、文件和事件。
+  # 使用 1 至 100 个英文字母、数字、点、下划线或连字符，不能单独使用 . 或 ..。
+  # 同一 Gitea 的 Pages 实例共享脚本数据时填相同值。不同 Gitea 共用后端时填不同值。
+  data_namespace: "forge"
+
+  # 必填。支持带安装子路径的 HTTP(S) URL，例如 https://forge.example.com/gitea。
+  url: "https://forge.example.com"
+
+  # 必填。文本文件内为 Gitea 登记的 Pages 实例令牌。
+  instance_token_file: "/run/secrets/pages-instance"
+
+  # 必填。登记的公开 Pages 根域名。填写 HTTP(S) 域名，不含端口、子路径或查询。
+  # 部署需为 *.pages.example.net 配置 DNS 和反代。各登记实例使用各自的根域。
+  pages_url: "https://pages.example.net"
+
+  # 增量同步基准间隔，默认 30 秒。失败时退避重试。启动时加 -full-sync 可强制全量同步。
+  sync_interval: "30s"
+
+  # 距上一次成功同步的最大离线服务期限，默认 24 小时。
+  offline_grace_period: "24h"
+
+scripts:
+  # 运行中的脚本实例上限，包含启动中、排空中和 always_on 实例。
+  # 发布验证另用一个串行的临时 VM，验证完成即释放。
+  max_instances: 64
+
+  # 默认按需启动。最后一个请求或长连接结束后累计空闲时长。
+  idle_timeout: "15m"
+
+  # fetch 和 http.proxy 共用的出站主机限制。空列表允许任意合规主机。
+  # 填精确主机名或 IP，不带协议、端口或通配符。例如 ["api.example.net"]。
+  allowed_hosts: []
+
+  # 是否允许脚本出站访问回环、私网和其他受限地址。默认 false。
+  allow_private_network: false
+
+  # KV、可写文件和事件可分别选择后端。空值使用默认值。
+  # 共享实例使用同一 gitea.data_namespace、对应的后端和前缀。
+  # 仓库数据按 repo ID 划分，组织 KV 按 owner 划分，versionEvent 还要求制品摘要相同。
+  # 发布状态和队列由各实例管理。
+
+  # kv.repo 和 kv.org。默认 badger://<data.directory>/user/kv。
+  # Badger 可显式指定目录及 prefix，如 badger:///srv/pages/user-kv?prefix=script。
+  # 支持 memory://（mem://）和 etcd://。
+  # local:///path/kv.json（storage:// 同义）是使用本地快照文件的内存 KV。
+  kv_url: ""
+
+  # storage 可写文件。默认 local://<data.directory>/user/files。
+  # 支持 local://（storage://）、memory://（mem://）、s3://、overlay://（mount://）。
+  storage_url: ""
+
+  # event 和 versionEvent。默认 memory://（mem:// 同义）。跨实例广播用 etcd://。
+  events_url: ""
+
+  # etcd 示例。脚本 KV 和广播使用不同的 prefix。广播前缀填写相对路径。
+  # endpoints 可用逗号分隔多个端点并覆盖 URL 主机。dial_timeout 默认为 5s。
+  # ca-file 指定 TLS CA，双向 TLS 用成对的 cert-file 和 key-file。
+  # server_name 可指定 TLS 校验的服务名。用户名密码放在 URL 的 user:password@ 部分。
+  # kv_url: "etcd://etcd.example.net:2379?prefix=pages-user-kv&ca-file=/run/secrets/etcd-ca.pem&dial_timeout=5s"
+  # events_url: "etcd://etcd.example.net:2379?prefix=pages-events&ca-file=/run/secrets/etcd-ca.pem&dial_timeout=5s"
+
+  # AWS S3 和 MinIO 示例。bucket 需提前创建，URL 路径是对象前缀。
+  # region 指定区域，profile 可选用 AWS SDK profile。默认使用 AWS SDK 凭据链。
+  # URL 内的 access_key 和 secret_key 必须成对提供，可另填 session_token。
+  # endpoint 未指定协议时默认 HTTPS。disable_ssl=true 可让这类 endpoint 使用 HTTP。
+  # path_style 控制路径式寻址，默认 false。http_timeout 默认 5m，0 沿用 SDK 客户端。
+  # temp_dir 指定对象操作的本地临时目录，默认系统临时目录。
+  # storage_url: "s3://pages-shared/user-files?region=us-east-1"
+  # storage_url: "s3://pages-shared/user-files?endpoint=https%3A%2F%2Fminio.example.net%3A9000&region=us-east-1&path_style=true"
+
+  # 已由系统挂载的共享文件系统，例如 NFS。
+  # storage_url: "local:///mnt/pages-user-files"
+
+  # overlay 以 upperdir（root 同义）指定根后端，mount=<路径>::<存储 URL> 可重复。
+  # 下例把公共目录挂给 forge 来源中 repo ID 为 123 的脚本，脚本用 storage.child("assets") 访问。
+  # 当嵌套 URL 带查询参数时，对完整 mount 值做 URL 编码。
+  # storage_url: "overlay://?upperdir=local:///var/lib/gitea-pages/user/files&mount=/forge/123/assets::local:///mnt/shared-assets"

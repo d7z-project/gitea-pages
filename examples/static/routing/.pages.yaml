@@ -1,0 +1,10 @@
+version: 1
+routes:
+  - path: /app
+    static:
+      root: public/app
+      spa_fallback: index.html
+  - path: /
+    static:
+      root: public
+      not_found: 404.html

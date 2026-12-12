@@ -1,0 +1,16 @@
+version: 1
+services:
+  main:
+    runtime: goja
+    entry: app/index.js
+  json:
+    runtime: goja
+    entry: app/json.js
+routes:
+  - path: /hello
+    service: main
+  - path: /json
+    service: json
+  - path: /
+    static:
+      root: public

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>存储文件管理</title>
+    <link rel="stylesheet" href="./files.css">
+</head>
+<body>
+<main>
+    <header>
+        <h1>存储文件管理</h1>
+        <p>管理当前仓库的 <code>storage.child("workspace")</code>。</p>
+    </header>
+
+    <section class="workspace" aria-labelledby="workspace-title">
+        <div class="toolbar">
+            <div class="location">
+                <h2 id="workspace-title">当前目录</h2>
+                <code id="current-path">/</code>
+            </div>
+            <div class="actions">
+                <button id="go-parent" type="button" disabled>返回上级</button>
+                <button id="refresh" type="button">刷新</button>
+            </div>
+        </div>
+
+        <div class="forms">
+            <form id="upload-form">
+                <label for="upload-file">上传文件</label>
+                <div class="field">
+                    <input id="upload-file" type="file" aria-describedby="upload-limit" required>
+                    <button class="primary" type="submit">上传</button>
+                </div>
+                <small id="upload-limit">正在读取上传限制…</small>
+            </form>
+
+            <form id="directory-form">
+                <label for="directory-name">创建子目录</label>
+                <div class="field">
+                    <input id="directory-name" type="text" placeholder="docs" required>
+                    <button type="submit">创建</button>
+                </div>
+            </form>
+        </div>
+
+        <p id="status" role="status" hidden></p>
+        <ul id="entries" aria-label="文件与目录"></ul>
+        <p id="empty" hidden>此目录为空。</p>
+    </section>
+
+    <details>
+        <summary>最近的 API 响应</summary>
+        <pre id="output"></pre>
+    </details>
+</main>
+<script src="./files.js" defer></script>
+</body>
+</html>
