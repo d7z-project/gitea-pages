@@ -19,7 +19,7 @@ func PreviewPath(repo string) string {
 }
 
 // Preview publishes a local directory after validating its configuration and scripts.
-func (a *App) Preview(ctx context.Context, owner, repo, dir string, check bool) error {
+func (a *App) Preview(ctx context.Context, owner, repo, dir string, check bool) (err error) {
 	if !a.preview {
 		return errors.New("local content requires preview mode")
 	}
@@ -32,7 +32,14 @@ func (a *App) Preview(ctx context.Context, owner, repo, dir string, check bool) 
 	if err != nil {
 		return err
 	}
-	defer func() { _ = scope.Unlock() }()
+	defer func() {
+		if !check && err != nil && ctx.Err() == nil {
+			a.mu.Lock()
+			a.previewFailed = true
+			a.mu.Unlock()
+		}
+		_ = scope.Unlock()
+	}()
 	tree, digest, unpin, err := a.install(ctx, repoID, "", archiveLimits, func(dst io.Writer) (string, error) {
 		return packDirectory(ctx, dir, dst)
 	})
@@ -43,15 +50,16 @@ func (a *App) Preview(ctx context.Context, owner, repo, dir string, check bool) 
 		unpin()
 		a.collect()
 	}()
-	a.mu.RLock()
-	current := a.active[repoID]
-	a.mu.RUnlock()
-	if !check && current != nil {
+	a.mu.Lock()
+	if current := a.active[repoID]; !check && current != nil {
 		site := current.version.Site
 		if site.TarGzSHA256 == digest && site.OwnerName == owner && site.RepoName == repo {
+			a.previewFailed = false
+			a.mu.Unlock()
 			return nil
 		}
 	}
+	a.mu.Unlock()
 	site := giteasync.Site{RepoID: repoID, OwnerName: owner, RepoName: repo, Enabled: true, TarGzSHA256: digest}
 	v, err := a.prepareRelease(ctx, site, "", tree)
 	if err != nil {
@@ -59,17 +67,13 @@ func (a *App) Preview(ctx context.Context, owner, repo, dir string, check bool) 
 	}
 	v.version.Default = true
 	a.mu.Lock()
-	fits := a.fitsResidentsLocked(repoID, v)
 	err = ctx.Err()
 	if err == nil {
 		err = a.ctx.Err()
 	}
-	if !fits || check || err != nil {
+	if check || err != nil {
 		a.mu.Unlock()
 		v.close()
-		if !fits {
-			return errScriptCapacity
-		}
 		return err
 	}
 	defer a.mu.Unlock()
@@ -77,11 +81,10 @@ func (a *App) Preview(ctx context.Context, owner, repo, dir string, check bool) 
 		a.retireLocked(old, false)
 	}
 	a.started = true
+	a.previewFailed = false
 	a.sites[repoID] = site
 	a.active[repoID] = v
-	for _, service := range v.services {
-		service.publish()
-	}
 	a.routes.Store(&routeTable{ready: true, previewMount: mount, previewRelease: v})
+	v.publishServices()
 	return nil
 }

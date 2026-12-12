@@ -14,10 +14,11 @@ type TrustedProxyPolicy struct {
 	prefixes []netip.Prefix
 }
 
+// RequestInfo combines the public address with the selected site and route.
 type RequestInfo struct {
-	ClientIP string
-	Scheme   string
-	Host     string
+	ClientIP, Scheme, Host         string
+	RequestID, DomainType          string
+	SitePath, MountPath, RoutePath string
 }
 
 func NewTrustedProxyPolicy(entries []string) (*TrustedProxyPolicy, error) {
@@ -58,9 +59,6 @@ func (p *TrustedProxyPolicy) isTrusted(addr netip.Addr) bool {
 }
 
 func ContextWithRequestInfo(ctx context.Context, info RequestInfo) context.Context {
-	if ctx == nil {
-		return ctx
-	}
 	return context.WithValue(ctx, requestInfoContextKey{}, info)
 }
 

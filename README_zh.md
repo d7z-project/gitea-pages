@@ -1,29 +1,24 @@
 # Gitea Pages v2
 
-[English](README.md)
+[English](README.md) · [站点示例](examples/README.md) · [Goja API](examples/js/README.md) · [服务端配置](configs/gitea-pages.example.yaml)
 
-用于发布静态网站和 JavaScript HTTP 服务的自托管工具。Gitea Pages 从 Gitea 拉取带版本的站点制品，并回报每个默认域名或自定义域名当前服务的版本。生产服务需要支持 Pages 同步协议的 Gitea 实例。[Gitea PR #40071](https://github.com/go-gitea/gitea/pull/40071)
-
-## 功能
-
-- 静态站点支持目录首页、自定义 404、SPA 回退和有容量限制的内存缓存。
-- Goja 服务支持异步 HTTP 处理、流式响应、SSE 和 WebSocket。
-- 自动同步并在本地发布站点制品，可配置磁盘占用上限。
-- 本地预览监听文件变化并重新加载，可独立于 Gitea 运行。
+从 Gitea 发布静态站点和 JavaScript HTTP 服务。Pages 拉取带版本的站点制品，在本地提供访问，并向 Gitea 回报当前生效的版本和域名。
 
 ## 快速开始
 
-解压发布包后，运行内置示例。使用源码时，先在仓库根目录用 Go 1.27 或更高版本执行 `make pages-preview gitea-pages`。
+在解压后的发布包中运行内置示例。使用源码时，先安装 Go 1.27 或更高版本，在仓库根目录执行 `make pages-preview gitea-pages`。
 
 ```sh
 ./pages-preview -dir examples/js/hello-world -watch
 ```
 
-打开 [localhost:8080](http://localhost:8080/) 或 Codespace 的 8080 端口转发地址。`/` 提供静态首页，`/hello` 由 Goja 处理。预览接受任意 Host，允许脚本访问本机和私网，适合在受信任的开发环境中使用。[预览参数与示例](examples/README.md)
+打开 [localhost:8080](http://localhost:8080/) 或 8080 端口的转发地址。`/` 提供静态首页，`/hello` 由 Goja 处理。修改文件后预览自动重载，校验失败时继续提供上次可用版本。
 
-## 站点配置
+预览可独立于 Gitea 运行。它接受任意 Host，允许脚本访问本机和私网，适合在受信任的开发环境中运行可信代码。
 
-纯静态站点可以直接放置 `index.html`。要同时运行脚本，将公开文件放在 `public/`，在站点根目录创建 `.pages.yaml`。
+## 发布站点
+
+纯静态站点只需一个 `index.html`。要同时提供静态文件和脚本服务，将公开文件放在 `public/`，在站点根目录创建 `.pages.yaml`。
 
 ```yaml
 version: 1
@@ -42,38 +37,56 @@ routes:
 在 `app/index.js` 注册处理器。访问 `/api/hello` 会返回 `{"path":"/hello"}`。
 
 ```js
-serve(request => http.json({ path: request.routePath }));
+serve(request => http.json({ path: request.routePath }))
 ```
 
-路由按完整路径段匹配，最长路径优先。脚本入口应放在静态目录之外。Goja 默认按需启动，空闲达到 `scripts.idle_timeout` 后回收。[站点配置说明](examples/README.md#site-configuration) · [Goja 服务](examples/js/README.md) · [TypeScript 声明](typescript/globals.d.ts)
+路由按完整路径段匹配，最长路径优先。静态文件支持 HTTP 缓存，脚本响应默认使用 `Cache-Control: no-store`。Goja 支持异步处理、流式响应、SSE 和 WebSocket。
 
-## 部署
+- [配置路由、回退页和缓存策略](examples/README.md#site-configuration)
+- [使用请求上下文、后台任务和存储](examples/js/README.md)
+- [查阅 TypeScript 声明](typescript/globals.d.ts)
 
-复制生产配置并填写 `gitea.url`、`gitea.instance_token_file`、`gitea.pages_url`、`gitea.data_namespace` 和 `data.directory`。令牌文件应包含 Gitea 签发的 Pages 实例令牌。数据目录、令牌文件和错误模板的相对路径均以配置文件所在目录为基准。[配置示例](configs/gitea-pages.example.yaml)
+## 部署服务
+
+生产环境需要支持 [Pages 同步协议](https://github.com/go-gitea/gitea/pull/40071) 的 Gitea 实例。在 Gitea 中登记 Pages 实例，将签发的令牌保存到服务可读的文件。
 
 ```sh
 cp configs/gitea-pages.example.yaml configs/gitea-pages.local.yaml
-# 启动前编辑 configs/gitea-pages.local.yaml。
+```
+
+启动前按[配置示例](configs/gitea-pages.example.yaml)填写以下参数。
+
+| 配置项 | 说明 |
+| --- | --- |
+| `gitea.url` | Gitea 地址，包含安装子路径 |
+| `gitea.instance_token_file` | 实例令牌文件路径 |
+| `gitea.pages_url` | 登记的 Pages 公开根地址，例如 `https://pages.example.net` |
+| `gitea.data_namespace` | 脚本数据后端中标识该 Gitea 来源的固定名称 |
+| `data.directory` | 供此 Pages 实例独占的本地目录 |
+
+```sh
 ./gitea-pages -config configs/gitea-pages.local.yaml
 ```
 
-如果 `gitea.pages_url` 是 `https://pages.example.net`，`docs/site` 仓库的访问地址为 `https://docs.pages.example.net/site/`，`docs/.pages` 的访问地址为 `https://docs.pages.example.net/`。Gitea 授权的自定义域名从 `/` 提供站点。
+为 `*.pages.example.net` 配置通配 DNS，并为每个自定义域名配置 DNS。由反向代理处理 TLS，保留公网 Host，在 `server.trusted_proxies` 中填入可信代理的地址，以采信其转发报头。
 
-为 Pages 根域名配置通配 DNS，并为每个自定义域名配置 DNS。由反向代理处理 TLS，保留公网 Host，并在 `server.trusted_proxies` 中填写代理的 IP 或网段以采信转发报头。可选的回环管理端口提供 `/live`、`/ready` 和 `/status`。
+| 站点 | 访问地址 |
+| --- | --- |
+| 仓库 `docs/site` | `https://docs.pages.example.net/site/` |
+| 所有者站点 `docs/.pages` | `https://docs.pages.example.net/` |
+| 已获授权的自定义域名 `www.example.org` | `https://www.example.org/` |
 
-新制品校验失败时，仍获授权的地址继续提供上次可用版本。异常退出或超过 `gitea.offline_grace_period` 后，Pages 会先同步再恢复该版本。
+更新失败时，仍获授权的地址继续提供上次可用版本。异常退出或超过离线服务期限后，Pages 会先同步再恢复站点。
 
-### 存储与错误页
+### 运维
 
-每个实例使用自己的 `data.directory`。通过 `data.max_release_storage_bytes` 限制已安装制品和安装临时文件的磁盘占用。通过 `server.static_cache` 调整内存文件缓存。设置 `server.error_page` 可替换 Pages 生成错误时使用的内置 HTML 模板。
-
-| 脚本数据 | 默认后端 | 共享后端示例 |
-| --- | --- | --- |
-| `scripts.kv_url` | 本地 Badger | etcd |
-| `scripts.storage_url` | 本地文件 | S3 或 MinIO |
-| `scripts.events_url` | 内存事件 | etcd |
-
-同一个 Gitea 来源的实例可使用相同的 `gitea.data_namespace` 和后端配置来共享脚本数据。etcd 的 KV 和事件各用独立前缀。[后端 URL 示例](configs/gitea-pages.example.yaml)
+| 类别 | 配置与行为 |
+| --- | --- |
+| 健康与状态 | 可选的回环管理端口提供 `/live`、`/ready` 和 `/status`。通过 `sites` 查看站点发布结果，通过 `scripts` 查看实例池用量和内存压力。 |
+| 存储 | `data.max_release_storage_bytes` 限制已安装制品和安装临时文件的磁盘占用。`server.static_cache` 控制内存文件缓存。 |
+| 错误页 | `server.error_page` 指定统一的 HTML 模板。`server.assets.directory` 中的文件会公开在所有域名的 `/@gitea-pages/assets/` 下，首次同步期间也可访问。[模板示例](examples/README.md#error-pages) |
+| 脚本容量 | Goja 实例共享 Go 堆，宿主缓冲配额约束在途数据。可通过 `GOMEMLIMIT` 设置进程级内存软上限。持续高压时，服务会回收空闲实例，限制新实例启动和大块缓冲申请。 |
+| 共享数据 | 同一 Gitea 来源的多个实例可以分别共享 KV、文件或事件。要共享哪类资源，就为各实例配置相同的命名空间和对应的后端 URL。[后端示例](configs/gitea-pages.example.yaml) · [事件范围](examples/js/README.md#lifecycle-and-data) |
 
 ## 开发
 
@@ -84,8 +97,8 @@ make check-types  # 需要 Node.js 和 npm
 make release
 ```
 
-`make release` 将两个可执行文件、配置模板、示例和 TypeScript 声明打包到 `dist/`。
+`make check-types` 检查 API 声明和服务端示例脚本。`make release` 将两个可执行文件、配置模板、指南、示例和 TypeScript 声明打包到 `dist/`。
 
 ## 许可证
 
-项目采用 Apache License 2.0。源自 Gitea 的代码标注了其 MIT 许可证。[Apache License 2.0](LICENSE) · [MIT 许可声明](LICENSES/MIT.txt)
+项目采用 [Apache License 2.0](LICENSE)。源自 Gitea 的代码标注了 [MIT 许可声明](LICENSES/MIT.txt)。

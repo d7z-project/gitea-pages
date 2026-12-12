@@ -6,28 +6,41 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"gopkg.d7z.net/gitea-pages/internal/giteasync"
-	engine "gopkg.d7z.net/gitea-pages/internal/script/goja"
+	"gopkg.d7z.net/gitea-pages/internal/script"
 	"gopkg.d7z.net/middleware/storage"
 )
 
 type activeRelease struct {
-	version  activeVersion
-	plan     sitePlan
-	dir      string
-	files    storage.CloserStorage
-	static   map[string]storage.CloserStorage
-	services map[string]*scriptService
-	ctx      context.Context
-	cancel   context.CancelFunc
-	mu       sync.Mutex
-	open     bool
-	refs     sync.WaitGroup
-	once     sync.Once
+	version     activeVersion // routing metadata, guarded by App.mu after publication
+	cachePrefix string
+	published   bool
+	plan        sitePlan
+	dir         string
+	files       storage.CloserStorage
+	static      map[string]storage.CloserStorage
+	services    map[string]*script.Service
+	ctx         context.Context
+	cancel      context.CancelFunc
+	mu          sync.Mutex
+	open        bool
+	refs        sync.WaitGroup
+	once        sync.Once
+}
+
+// Publish only after installing the route table. A domain change can
+// reuse this release while one or more services are idle.
+func (v *activeRelease) publishServices() {
+	if v.published {
+		return
+	}
+	v.published = true
+	for _, service := range v.services {
+		service.Publish()
+	}
 }
 
 func (v *activeRelease) retain() bool {
@@ -44,7 +57,7 @@ func (v *activeRelease) close() {
 	v.once.Do(func() {
 		v.cancel()
 		for _, s := range v.services {
-			s.stopInstance()
+			s.Close()
 		}
 		for _, fs := range v.static {
 			_ = fs.Close()
@@ -62,9 +75,9 @@ func (a *App) retireLocked(v *activeRelease, immediate bool) {
 	if immediate {
 		v.cancel()
 	}
-	var running []*engine.Service
+	var running []script.Instance
 	for _, s := range v.services {
-		if vm := s.retire(); vm != nil {
+		if vm := s.Retire(); vm != nil {
 			running = append(running, vm)
 		}
 	}
@@ -94,8 +107,9 @@ func (a *App) withdrawLocked(id int64) {
 func (a *App) prepareRelease(ctx context.Context, s giteasync.Site, root, tree string) (*activeRelease, error) {
 	life, stop := context.WithCancel(a.ctx)
 	v := &activeRelease{
-		version: activeVersion{Site: s, Root: root},
-		dir:     tree, static: map[string]storage.CloserStorage{}, services: map[string]*scriptService{},
+		version:     activeVersion{Site: s, Root: root},
+		cachePrefix: strconv.FormatInt(s.RepoID, 10) + "/" + s.TarGzSHA256 + "/",
+		dir:         tree, static: map[string]storage.CloserStorage{}, services: map[string]*script.Service{},
 		ctx: life, cancel: stop, open: true,
 	}
 	ok := false
@@ -126,60 +140,36 @@ func (a *App) prepareRelease(ctx context.Context, s giteasync.Site, root, tree s
 	if err = userFiles.MkdirAll(".", 0o700); err != nil {
 		return nil, err
 	}
-	fetch := engine.FetchConfig{
-		Enabled: true, MaxResponseBodyBytes: 16 << 20,
+	fetch := script.FetchConfig{
+		Enabled: true, MaxResponseBodyBytes: a.cfg.Scripts.MaxBufferBytes,
 		AllowedHosts: a.cfg.Scripts.AllowedHosts, BlockPrivateNetwork: !a.cfg.Scripts.AllowPrivateNetwork,
 	}
-	host := engine.Host{
-		Owner: s.OwnerName, Repo: s.RepoName, Version: s.TarGzSHA256, Files: v.files, Storage: userFiles,
-		RepoDB: a.user.Child("repo", ns, repoID), OrgDB: a.user.Child("org", ns, s.OwnerName),
+	host := script.Host{
+		Owner: s.OwnerName, Repo: s.RepoName, Version: s.TarGzSHA256,
+		Files: v.files, Storage: userFiles, Preview: a.preview,
+		Status: func() script.SiteStatus { return a.scriptStatus(s.RepoID, v) },
+		RepoDB: script.NewDatabase(a.user.Child("repo", ns, repoID)), OrgDB: script.NewDatabase(a.user.Child("org", ns, s.OwnerName)),
 		Event: a.events.Child("repo", ns, repoID), VersionEvent: a.events.Child("version", ns, repoID, s.TarGzSHA256),
-		MaxBody: a.cfg.Server.MaxRequestBodyBytes, AtomicFileReplace: a.atomicFiles, Fetch: fetch, Proxy: engine.NewProxy(fetch),
+		MaxBody: a.cfg.Server.MaxRequestBodyBytes, AtomicFileReplace: a.atomicFiles, Fetch: fetch, Proxy: script.NewProxy(life, fetch),
+	}
+	if !a.preview {
+		host.RepoID = repoID
 	}
 	if a.debug != nil {
-		host.Diagnostic = func(ctx context.Context, id, trace string) {
-			if id != "" && trace != "" {
-				_ = a.debug.Child("script").Put(ctx, id, nil, strings.NewReader(trace), diagnosticTTL)
-			}
-		}
+		host.Diagnostic = a.saveScriptTrace
 	}
-	for name, sc := range v.plan.Services {
-		service := &scriptService{pool: &a.scripts, ctx: life, host: host, entry: sc.Entry, alwaysOn: sc.Lifecycle == "always_on"}
-		v.services[name] = service
-		startup, cancel := context.WithTimeout(ctx, scriptStartTimeout)
-		err := service.validate(startup)
-		cancel()
+	for name, cfg := range v.plan.Services {
+		host.ServiceName, host.Runtime = name, cfg.Runtime
+		service, err := a.scripts.Prepare(ctx, life, host, cfg.Entry)
 		if err != nil {
 			var fileError *os.PathError
-			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.As(err, &fileError) {
+			if errors.Is(err, script.ErrBusy) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.As(err, &fileError) {
 				return nil, err
 			}
 			return nil, fmt.Errorf("%w: service %s: %w", errInvalid, name, err)
 		}
+		v.services[name] = service
 	}
 	ok = true
 	return v, nil
-}
-
-// fitsResidentsLocked checks permanent demand while the application lock is held.
-func (a *App) fitsResidentsLocked(id int64, candidate *activeRelease) bool {
-	pool := &a.scripts
-	pool.mu.Lock()
-	defer pool.mu.Unlock()
-	count := len(pool.residents)
-	if current := a.active[id]; current != nil {
-		for _, service := range current.services {
-			if _, ok := pool.residents[service]; ok {
-				count--
-			}
-		}
-	}
-	if candidate.version.Default || candidate.version.Custom {
-		for _, service := range candidate.services {
-			if service.alwaysOn {
-				count++
-			}
-		}
-	}
-	return count <= pool.maxInstances
 }

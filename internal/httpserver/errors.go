@@ -40,12 +40,14 @@ func WithErrorPage(r *http.Request, page *template.Template) *http.Request {
 
 // Error sends a Pages-generated HTTP error without exposing internal error details.
 func Error(w http.ResponseWriter, r *http.Request, message string, status int) {
+	header := w.Header()
+	setErrorHeaders(header)
 	data := struct {
 		Status                          int
 		Title, Message, Path, RequestID string
 	}{
 		Status: status, Title: http.StatusText(status), Message: message,
-		Path: r.URL.Path, RequestID: w.Header().Get("X-Request-ID"),
+		Path: r.URL.Path, RequestID: header.Get("X-Request-ID"),
 	}
 	var body bytes.Buffer
 	if page, _ := r.Context().Value(errorPageKey{}).(*template.Template); page != nil {
@@ -61,13 +63,19 @@ func Error(w http.ResponseWriter, r *http.Request, message string, status int) {
 		}
 	}
 
-	header := w.Header()
 	header.Set("Content-Type", "text/html; charset=utf-8")
 	header.Set("Content-Length", strconv.Itoa(body.Len()))
-	header.Set("Cache-Control", "no-store")
-	header.Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(body.Bytes())
 	}
+}
+
+func setErrorHeaders(header http.Header) {
+	header.Del("ETag")
+	header.Del("Last-Modified")
+	header.Del("Expires")
+	header.Del("Content-Encoding")
+	header.Set("Cache-Control", "no-store")
+	header.Set("X-Content-Type-Options", "nosniff")
 }

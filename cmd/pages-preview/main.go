@@ -19,6 +19,7 @@ import (
 
 type options struct {
 	dir, data, listen, owner, repo string
+	errorPage, assetsDir           string
 	check, watch, debug            bool
 }
 
@@ -26,6 +27,8 @@ func main() {
 	var o options
 	flag.StringVar(&o.dir, "dir", ".", "source directory")
 	flag.StringVar(&o.data, "data-dir", "", "persistent preview volume")
+	flag.StringVar(&o.errorPage, "error-page", "", "HTML error template")
+	flag.StringVar(&o.assetsDir, "assets-dir", "", "public files served under /@gitea-pages/assets/")
 	flag.StringVar(&o.listen, "listen", "127.0.0.1:8080", "preview address")
 	flag.StringVar(&o.owner, "owner", "preview", "owner")
 	flag.StringVar(&o.repo, "repo", ".pages", "repository")
@@ -92,7 +95,11 @@ func run(ctx context.Context, o options) error {
 		}
 		management = "127.0.0.1:0"
 	}
-	cfg := app.Config{Data: app.DataConfig{Directory: data}, Gitea: app.GiteaConfig{DataNamespace: "preview"}}
+	cfg := app.Config{
+		Server: app.ServerConfig{ErrorPage: o.errorPage, Assets: app.AssetConfig{Directory: o.assetsDir}},
+		Data:   app.DataConfig{Directory: data},
+		Gitea:  app.GiteaConfig{DataNamespace: "preview"},
+	}
 	pages, err := app.Open(cfg, app.Options{Preview: true, EphemeralScriptData: o.data == "", Debug: management != ""})
 	if err != nil {
 		return err

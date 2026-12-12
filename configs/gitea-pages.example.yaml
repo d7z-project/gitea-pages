@@ -1,22 +1,23 @@
 # Gitea Pages v2 生产配置
 # 复制为 configs/gitea-pages.local.yaml，填入部署地址和实例令牌文件。
-# 数据目录、令牌文件和错误模板的相对路径均以此配置文件所在目录为基准。
+# 数据目录、令牌文件、错误模板和公共资源目录的相对路径均以此配置文件所在目录为基准。
 # 配置文件上限为 1 MiB。字节数用整数，时间用 Go 时长格式（5s、30s、24h）。
-# 限额和时长为 0 时使用默认值，负值会导致启动失败。
+# 除 scripts.idle_timeout 外，限额和时长为 0 时使用默认值。负值会导致启动失败。
 
 server:
   # 访客 HTTP 监听地址。HTTPS 和自定义域名的 TLS 由反向代理处理。
   listen: "127.0.0.1:8080"
 
-  # /live、/ready、/status 仅允许监听回环地址。留空关闭。
+  # 管理接口仅监听回环地址。留空关闭。/live 检查进程，/ready 检查是否可服务。
+  # /status 中 sites 按仓库 ID 列出发布结果，scripts 汇总实例、任务、在途字节和内存压力。
   admin_listen: "127.0.0.1:8081"
 
   # 可采信转发报头的直接代理 IP 或 CIDR。空列表表示不采信转发报头。
   # 反代与 Pages 同机时，可按实际代理出口填写 ["127.0.0.1", "::1"]。
   trusted_proxies: []
 
-  # 脚本请求体上限，默认 16 MiB。
-  max_request_body_bytes: 16777216
+  # 脚本请求体上限，默认 64 MiB。
+  max_request_body_bytes: 67108864
 
   # 普通换版时允许旧请求及长连接排空的时长，默认 30 秒。
   drain_timeout: "30s"
@@ -27,7 +28,15 @@ server:
   # 启动时读取并解析模板，文件读取或语法错误会阻止启动。
   error_page: ""
 
-  # 公开静态文件的进程内 LRU。TTL 从载入时计算，内存缓存定期清理。
+  # 部署方公开的本地目录，可供全局错误模板引用。所有域名共用，独立于站点发布状态。
+  assets:
+    # 留空关闭。目录必须已存在，且只存放可公开访问的文件。
+    # 例如填 "templates/assets"，模板可引用 /@gitea-pages/assets/style.css。
+    directory: ""
+    # 默认缓存一小时。文件的弱 ETag 由修改时间和大小生成。
+    cache_control: "public, max-age=3600, must-revalidate"
+
+  # 站点制品中静态文件的进程内 LRU。TTL 从载入时计算，内存缓存定期清理。
   static_cache:
     max_entries: 4096
     max_bytes: 67108864       # 64 MiB
@@ -65,12 +74,21 @@ gitea:
   offline_grace_period: "24h"
 
 scripts:
-  # 运行中的脚本实例上限，包含启动中、排空中和 always_on 实例。
-  # 发布验证另用一个串行的临时 VM，验证完成即释放。
-  max_instances: 64
+  # 所有运行时共用实例池，包含启动中、后台运行和排空中的实例。另有一个串行验证名额。
+  max_instances: 128
 
-  # 默认按需启动。最后一个请求或长连接结束后累计空闲时长。
+  # 最后一个请求或连接结束后的复用时间。0s 表示立即释放。后台任务独立保活。
   idle_timeout: "15m"
+
+  # 每个实例独立计算普通请求和长连接（响应流、SSE、WebSocket、代理）。
+  max_requests_per_instance: 128
+  max_streams_per_instance: 256
+
+  # 单次缓冲、单实例在途数据和进程内在途数据上限，三者须依次递增或相等。
+  # Goja 与服务共享 Go 堆。可通过 GOMEMLIMIT 设置进程软上限，例如 32 GiB 容器可先试 24GiB。
+  max_buffer_bytes: 67108864                 # 64 MiB
+  max_inflight_bytes_per_instance: 536870912 # 512 MiB
+  max_inflight_bytes: 4294967296             # 4 GiB
 
   # fetch 和 http.proxy 共用的出站主机限制。空列表允许任意合规主机。
   # 填精确主机名或 IP，不带协议、端口或通配符。例如 ["api.example.net"]。
@@ -81,8 +99,7 @@ scripts:
 
   # KV、可写文件和事件可分别选择后端。空值使用默认值。
   # 共享实例使用同一 gitea.data_namespace、对应的后端和前缀。
-  # 仓库数据按 repo ID 划分，组织 KV 按 owner 划分，versionEvent 还要求制品摘要相同。
-  # 发布状态和队列由各实例管理。
+  # 仓库数据按仓库 ID 划分，组织 KV 按所有者划分。发布状态和队列由各实例管理。
 
   # kv.repo 和 kv.org。默认 badger://<data.directory>/user/kv。
   # Badger 可显式指定目录及 prefix，如 badger:///srv/pages/user-kv?prefix=script。
@@ -94,7 +111,9 @@ scripts:
   # 支持 local://（storage://）、memory://（mem://）、s3://、overlay://（mount://）。
   storage_url: ""
 
-  # event 和 versionEvent。默认 memory://（mem:// 同义）。跨实例广播用 etcd://。
+  # 事件默认使用 memory://（mem:// 同义），只在当前进程广播。
+  # 使用相同的 etcd 集群、事件前缀和 data_namespace 时，同仓库、同事件键的在线订阅可跨实例接收。
+  # event 可跨版本，versionEvent 还要求制品摘要相同。
   events_url: ""
 
   # etcd 示例。脚本 KV 和广播使用不同的 prefix。广播前缀填写相对路径。

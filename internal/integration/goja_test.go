@@ -138,6 +138,9 @@ serve(router)
 		t.Fatal(err)
 	}
 	defer res.Body.Close()
+	if res.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("SSE headers: %v", res.Header)
+	}
 	scan := bufio.NewScanner(res.Body)
 	if !scan.Scan() || scan.Text() != "data: ready" {
 		t.Fatalf("first event: %q %v", scan.Text(), scan.Err())
@@ -158,11 +161,14 @@ serve(router)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/api/ws", nil)
+	conn, handshake, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/api/ws", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	if handshake.Header.Get("Cache-Control") != "" {
+		t.Fatalf("upgrade headers: %v", handshake.Header)
+	}
 	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
 	if err = conn.WriteMessage(websocket.TextMessage, []byte("echo")); err != nil {
 		t.Fatal(err)
@@ -179,11 +185,14 @@ const router = http.router()
 router.get("/stream", async () => {
   const {stream, response} = http.stream({status: 201})
   response.headers.set("X-Stream", "ready")
-  const outgoing = await http.withHeaders(response, {"Cache-Control": "no-store"})
+  const outgoing = await http.withHeaders(response, {"Cache-Control": "private, max-age=60"})
   await stream.write("first")
   await stream.close()
   return outgoing
 })
+router.get("/expires", () => http.text("ok", {headers: {"Expires": "Wed, 21 Oct 2037 07:28:00 GMT"}}))
+router.get("/redirect", request => http.redirect(request.mountPath + "/next"))
+router.get("/permanent", () => http.redirect("/new", 308))
 router.get("/invalid", async () => {
   const {stream, response} = http.stream({status: 700})
   await stream.close()
@@ -191,6 +200,8 @@ router.get("/invalid", async () => {
 })
 router.get("/headers", async () => {
   const headers = new Headers([["X-Test", "one"], ["x-test", "two"]])
+  headers.set("X-Request-ID", "external")
+  headers.set("Vary", "Origin, Accept-Language")
   const original = http.text(headers.get("x-test"), {headers})
   const next = await http.setCookie(original, "first", "1")
   if (original.bodyUsed) throw new Error("helper consumed the source")
@@ -213,22 +224,36 @@ router.get("/body", async () => {
 serve(router)
 `})
 	for _, tc := range []struct {
-		path                string
-		status              int
-		header, value, body string
+		path                        string
+		status                      int
+		header, value, body, policy string
 	}{
-		{"stream", 201, "X-Stream", "ready", "first"},
-		{"invalid", 500, "", "", ""},
-		{"headers", 200, "X-Test", "one", "one, two"},
-		{"body", 200, "Content-Type", "application/json", `[true,true,true,97,"abc"]`},
+		{"stream", 201, "X-Stream", "ready", "first", "private, max-age=60"},
+		{"invalid", 500, "", "", "", "no-store"},
+		{"expires", 200, "Expires", "Wed, 21 Oct 2037 07:28:00 GMT", "ok", ""},
+		{"redirect", 302, "Location", "/api/next", "", "no-store"},
+		{"permanent", 308, "Location", "/new", "", "no-store"},
+		{"headers", 200, "X-Test", "one", "one, two", "no-store"},
+		{"body", 200, "Content-Type", "application/json", `[true,true,true,97,"abc"]`, "no-store"},
 	} {
-		w := httptest.NewRecorder()
-		pages.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/"+tc.path, nil))
-		if tc.path == "headers" && strings.Join(w.Result().Header.Values("Set-Cookie"), ",") != "first=1,second=2" {
-			t.Errorf("cookies: %v", w.Result().Header.Values("Set-Cookie"))
+		w := serveRequest(pages, http.MethodGet, "/api/"+tc.path)
+		h := w.Result().Header
+		if strings.Join(h.Values("Cache-Control"), ",") != tc.policy {
+			t.Errorf("%s cache: %v", tc.path, h)
 		}
-		if w.Code != tc.status || tc.header != "" && w.Result().Header.Get(tc.header) != tc.value || tc.body != "" && w.Body.String() != tc.body {
-			t.Errorf("%s: %d %v %q", tc.path, w.Code, w.Result().Header, w.Body.String())
+		if tc.path == "headers" {
+			if ids := h.Values("X-Request-ID"); len(ids) != 1 || ids[0] == "external" {
+				t.Errorf("request ID: %v", ids)
+			}
+			if vary := strings.Join(h.Values("Vary"), ","); strings.Count(vary, "Origin") != 1 || !strings.Contains(vary, "Accept-Language") {
+				t.Errorf("vary: %s", vary)
+			}
+			if strings.Join(h.Values("Set-Cookie"), ",") != "first=1,second=2" {
+				t.Errorf("cookies: %v", h.Values("Set-Cookie"))
+			}
+		}
+		if w.Code != tc.status || tc.header != "" && h.Get(tc.header) != tc.value || tc.body != "" && w.Body.String() != tc.body {
+			t.Errorf("%s: %d %v %q", tc.path, w.Code, h, w.Body.String())
 		}
 	}
 }
@@ -241,8 +266,7 @@ try { kv.repo("data").set("candidate","leaked") } catch { blocked++ }
 page.onActivate(() => { kv.repo("data").set("ready","yes") })
 serve(() => http.json([blocked, storage.existsSync("candidate"), kv.repo("data").get("candidate"), kv.repo("data").get("ready")]))
 `})
-	w := httptest.NewRecorder()
-	pages.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://preview.example.net/api", nil))
+	w := serveRequest(pages, http.MethodGet, "http://preview.example.net/api")
 	if w.Code != 200 || w.Body.String() != `[2,false,null,"yes"]` {
 		t.Fatalf("candidate isolation: %d %s", w.Code, w.Body.String())
 	}
@@ -256,18 +280,16 @@ func TestGojaExecutionLimitKeepsStaticAvailable(t *testing.T) {
 	})
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		w := httptest.NewRecorder()
-		pages.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://preview.example.net/api", nil))
+		w := serveRequest(pages, http.MethodGet, "http://preview.example.net/api")
 		done <- w
 	}()
-	w := httptest.NewRecorder()
-	pages.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://preview.example.net/", nil))
+	w := serveRequest(pages, http.MethodGet, "http://preview.example.net/")
 	if w.Code != http.StatusOK || w.Body.String() != "available" {
 		t.Fatalf("static site blocked: %d %q", w.Code, w.Body.String())
 	}
 	select {
 	case res := <-done:
-		if res.Code != http.StatusGatewayTimeout && res.Code != http.StatusServiceUnavailable {
+		if res.Code != http.StatusGatewayTimeout {
 			t.Fatalf("infinite script returned %d %q", res.Code, res.Body.String())
 		}
 	case <-time.After(5 * time.Second):
@@ -291,8 +313,7 @@ func TestStorageCopyPreservesSource(t *testing.T) {
 			return http.text(result)
 		})`,
 	})
-	response := httptest.NewRecorder()
-	pages.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "http://localhost/api", nil))
+	response := serveRequest(pages, http.MethodGet, "http://localhost/api")
 	if response.Code != http.StatusOK || response.Body.String() != "working" {
 		t.Fatalf("copied file: %d %q", response.Code, response.Body.String())
 	}

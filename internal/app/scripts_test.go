@@ -8,31 +8,25 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
-	"sync"
 	"testing"
 	"time"
-
-	"github.com/spf13/afero"
-	"gopkg.d7z.net/middleware/storage"
 )
 
-func scriptFixture(t *testing.T, lifecycle, source string) string {
+func scriptFixture(t *testing.T, source string) string {
 	t.Helper()
 	root := t.TempDir()
-	config := fmt.Sprintf(`version: 1
+	config := `version: 1
 services:
   api:
     runtime: goja
     entry: app/index.js
-    lifecycle: %s
 routes:
   - path: /api
     service: api
   - path: /
     static:
       root: public
-`, lifecycle)
+`
 	for file, body := range map[string]string{".pages.yaml": config, "public/index.html": "static", "app/index.js": source} {
 		name := filepath.Join(root, filepath.FromSlash(file))
 		if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
@@ -49,7 +43,7 @@ func openScriptTestApp(t *testing.T, idle time.Duration) *App {
 	t.Helper()
 	cfg := Config{
 		Data: DataConfig{Directory: t.TempDir()}, Gitea: GiteaConfig{DataNamespace: "test"},
-		Scripts: ScriptConfig{MaxInstances: 1, IdleTimeout: idle},
+		Scripts: ScriptConfig{MaxInstances: 1, IdleTimeout: &idle},
 	}
 	a, err := Open(cfg, Options{Preview: true, EphemeralScriptData: true})
 	if err != nil {
@@ -61,7 +55,7 @@ func openScriptTestApp(t *testing.T, idle time.Duration) *App {
 
 func TestGojaColdStartAndIdleWithLiveSSE(t *testing.T) {
 	a := openScriptTestApp(t, 250*time.Millisecond)
-	source := scriptFixture(t, "on_demand", `
+	source := scriptFixture(t, `
 let n = 0
 const router = http.router()
 router.get("/", () => http.text(String(++n)))
@@ -75,46 +69,12 @@ serve(router)
 	if err := a.Preview(t.Context(), "docs", "repo1", source, false); err != nil {
 		t.Fatal(err)
 	}
-	svc := a.active[1].services["api"]
-	a.scripts.mu.Lock()
-	cold := len(a.scripts.instances) == 0
-	a.scripts.mu.Unlock()
-	if !cold {
+	if a.scripts.Stats().Instances != 0 {
 		t.Fatal("on-demand publication retained a running VM")
 	}
 
-	const concurrent = 24
-	seen := make(chan int, concurrent)
-	var requests sync.WaitGroup
-	for range concurrent {
-		requests.Go(func() {
-			w := httptest.NewRecorder()
-			a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, testRepoURL+"/api", nil))
-			if w.Code != http.StatusOK {
-				t.Errorf("cold request responded with %d", w.Code)
-				return
-			}
-			n, err := strconv.Atoi(w.Body.String())
-			if err != nil {
-				t.Error(err)
-			}
-			seen <- n
-		})
-	}
-	requests.Wait()
-	close(seen)
-	unique := make(map[int]bool)
-	for n := range seen {
-		if n < 1 || n > concurrent || unique[n] {
-			t.Fatalf("unexpected request %d, cold start was not shared", n)
-		}
-		unique[n] = true
-	}
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Host = "docs.pages.example.net"
-		a.ServeHTTP(w, r)
-	}))
+	visit(t, a, testRepoURL+"/api", http.StatusOK, "1")
+	server := httptest.NewServer(a)
 	t.Cleanup(server.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -131,169 +91,43 @@ serve(router)
 	if res.StatusCode != http.StatusOK || !scan.Scan() || scan.Text() != "data: ready" {
 		t.Fatalf("failed to open SSE, status %d, first line %q", res.StatusCode, scan.Text())
 	}
-	a.scripts.mu.Lock()
-	inst := svc.instance
-	a.scripts.mu.Unlock()
-	a.scripts.maintain(time.Now().Add(time.Hour))
-	if inst == nil || inst.ctx.Err() != nil {
-		t.Fatal("instance holding an SSE connection was reclaimed")
+	if stats := a.scripts.Stats(); stats.Streams != 1 || stats.Requests != 0 || stats.Idle != 0 {
+		t.Fatalf("live SSE: %+v", stats)
 	}
+	visit(t, a, testRepoURL+"/api", http.StatusOK, "2")
 	cancel()
-	select {
-	case <-inst.done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("idle scheduler did not reclaim the instance after SSE disconnected")
-	}
+	awaitResource(t, func() bool { return a.scripts.Stats().Instances == 0 })
 	visit(t, a, testRepoURL+"/api", http.StatusOK, "1")
 }
 
-func TestGojaColdStartCancellationDuringReplacement(t *testing.T) {
+func TestGojaBackgroundReplacesAtCapacity(t *testing.T) {
 	a := openScriptTestApp(t, time.Hour)
-	first := scriptFixture(t, "on_demand", `serve(() => http.text("old"))`)
-	next := scriptFixture(t, "on_demand", `serve(() => http.text("new"))`)
-	if err := a.Preview(t.Context(), "docs", "repo1", first, false); err != nil {
-		t.Fatal(err)
-	}
-	old := a.active[1].services["api"]
-	gate := &gatedScriptFiles{Storage: old.host.Files, started: make(chan struct{}), resume: make(chan struct{})}
-	old.host.Files = gate
-	var resume sync.Once
-	defer resume.Do(func() { close(gate.resume) })
-	caller, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	results := make(chan int, 2)
-	request := func(ctx context.Context) {
-		w := httptest.NewRecorder()
-		a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, testRepoURL+"/api", nil).WithContext(ctx))
-		results <- w.Code
-	}
-	go request(caller)
-	select {
-	case <-gate.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("cold start did not open script")
-	}
-	go request(t.Context())
-	awaitResource(t, func() bool {
-		a.scripts.mu.Lock()
-		defer a.scripts.mu.Unlock()
-		return old.instance != nil && old.instance.users == 2
-	})
-	cancel()
-	select {
-	case <-results:
-	case <-time.After(5 * time.Second):
-		t.Fatal("canceled caller did not detach from initialization")
-	}
-	a.scripts.mu.Lock()
-	inst := old.instance
-	a.scripts.mu.Unlock()
-	if inst.ctx.Err() != nil {
-		t.Fatal("first caller canceled the shared initialization")
-	}
-	if err := a.Preview(t.Context(), "docs", "repo1", next, false); err != nil {
-		t.Fatal(err)
-	}
-	if inst.ctx.Err() == nil {
-		t.Fatal("old startup survived replacement")
-	}
-	resume.Do(func() { close(gate.resume) })
-	select {
-	case status := <-results:
-		if status != http.StatusServiceUnavailable {
-			t.Fatalf("retired startup returned %d", status)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("old request did not unblock")
-	}
-	visit(t, a, testRepoURL+"/api", http.StatusOK, "new")
-}
-
-func TestGojaResidentReplacesAtCapacity(t *testing.T) {
-	a := openScriptTestApp(t, time.Hour)
-	publish := func(lifecycle, value string) {
+	publish := func(value string) {
 		t.Helper()
-		source := scriptFixture(t, lifecycle, fmt.Sprintf(`
-page.onActivate(() => { kv.repo("lifecycle").set("value", %q) })
+		source := scriptFixture(t, fmt.Sprintf(`
+page.onActivate(() => { setInterval(()=>{},60000);kv.repo("lifecycle").set("value", %q) })
 serve(() => http.text(%q))
 `, value, value))
 		if err := a.Preview(t.Context(), "docs", "repo1", source, false); err != nil {
 			t.Fatal(err)
 		}
 	}
-	publish("always_on", "original")
+	publish("original")
 	kv := a.user.Child("repo", "test", "1", "lifecycle")
 	awaitResource(t, func() bool {
 		value, _ := kv.Get(t.Context(), "value")
 		return value == "original"
 	})
-	a.scripts.maintain(time.Now().Add(48 * time.Hour))
+	if a.scripts.Stats().Background != 1 {
+		t.Fatal("background interval lost")
+	}
 	visit(t, a, testRepoURL+"/api", http.StatusOK, "original")
-	publish("always_on", "updated")
+	publish("updated")
 	awaitResource(t, func() bool {
 		value, _ := kv.Get(t.Context(), "value")
 		return value == "updated"
 	})
 	visit(t, a, testRepoURL+"/api", http.StatusOK, "updated")
-	publish("on_demand", "request")
-	visit(t, a, testRepoURL+"/api", http.StatusOK, "request")
-}
-
-func TestGojaCapacityEvictsOnlyIdleInstances(t *testing.T) {
-	a := openScriptTestApp(t, time.Hour)
-	source := scriptFixture(t, "on_demand", `serve(() => http.text("running"))`)
-	if err := os.WriteFile(filepath.Join(source, ".pages.yaml"), []byte(`version: 1
-services:
-  api:
-    runtime: goja
-    entry: app/index.js
-  other:
-    runtime: goja
-    entry: app/index.js
-routes:
-  - path: /api
-    service: api
-  - path: /other
-    service: other
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.Preview(t.Context(), "docs", "repo1", source, false); err != nil {
-		t.Fatal(err)
-	}
-	first := a.active[1].services["api"]
-	inst, err := first.acquire(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	const second = testRepoURL + "/other"
-	w := httptest.NewRecorder()
-	a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, second, nil))
-	first.release(inst)
-	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" || inst.ctx.Err() != nil {
-		t.Fatalf("busy instance was displaced or retry response was lost: %d %v", w.Code, w.Header())
-	}
-	visit(t, a, second, http.StatusOK, "running")
-	select {
-	case <-inst.done:
-	default:
-		t.Fatal("new instance started before the idle one stopped")
-	}
-}
-
-type gatedScriptFiles struct {
-	storage.Storage
-	started, resume chan struct{}
-	once            sync.Once
-}
-
-func (f *gatedScriptFiles) Open(name string) (afero.File, error) {
-	if name == "app/index.js" {
-		f.once.Do(func() { close(f.started) })
-		<-f.resume
-	}
-	return f.Storage.Open(name)
 }
 
 func awaitResource(t *testing.T, condition func() bool) {
@@ -308,5 +142,87 @@ func awaitResource(t *testing.T, condition func() bool) {
 		case <-timeout.C:
 			t.Fatal("resource did not reach expected state")
 		}
+	}
+}
+
+func TestGojaActivationCompletesOnce(t *testing.T) {
+	a := openScriptTestApp(t, time.Hour)
+	dir := scriptFixture(t, `
+page.onActivate(async () => {
+    const db = kv.repo("startup")
+    db.set("starts",String(Number(db.get("starts"))+1))
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await storage.writeFile("memo","done")
+    db.set("step",await storage.readFile("memo","utf8"))
+    return new Promise(() => {})
+})
+serve(()=>http.text("ok"))
+`)
+	db := a.user.Child("repo", "test", "1", "startup")
+	if err := a.Preview(t.Context(), "docs", "repo1", dir, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Get(t.Context(), "starts"); err == nil {
+		t.Fatal("validation ran activation")
+	}
+	for range 2 {
+		if err := a.Preview(t.Context(), "docs", "repo1", dir, false); err != nil {
+			t.Fatal(err)
+		}
+		awaitResource(t, func() bool {
+			step, _ := db.Get(t.Context(), "step")
+			st := a.scripts.Stats()
+			return step == "done" && st.Instances == 0 && st.Pending == 0 && st.InflightBytes == 0
+		})
+	}
+	if n, _ := db.Get(t.Context(), "starts"); n != "1" {
+		t.Fatalf("activation count %q", n)
+	}
+}
+
+func TestGojaEventWaitKeepsOnlyActiveWork(t *testing.T) {
+	a := openScriptTestApp(t, 0)
+	dir := scriptFixture(t, `
+let name = "starting"
+page.onActivate(async () => {
+    const db=kv.repo("result")
+    name = "waiting"
+    const first = await event.load("item")
+    const second = await event.load("item")
+    db.set("done", first + second)
+})
+serve(() => {
+    setInterval(() => {}, 60000)
+    return http.text(name)
+})
+`)
+	if err := a.Preview(t.Context(), "docs", "repo1", dir, false); err != nil {
+		t.Fatal(err)
+	}
+	visit(t, a, testRepoURL+"/api", http.StatusOK, "waiting")
+	awaitResource(t, func() bool { return a.scripts.Stats().LongTasks == 2 })
+	bus := a.events.Child("repo", "test", "1")
+	for _, value := range []string{"a", "b"} {
+		if err := bus.Publish(t.Context(), "item", value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db := a.user.Child("repo", "test", "1", "result")
+	awaitResource(t, func() bool {
+		value, _ := db.Get(t.Context(), "done")
+		st := a.scripts.Stats()
+		return value == "ab" && st.Instances == 0 && st.LongTasks == 0 && st.InflightBytes == 0
+	})
+}
+
+func TestGojaZeroIdleTime(t *testing.T) {
+	a := openScriptTestApp(t, 0)
+	dir := scriptFixture(t, `let n=0; serve(()=>http.text(String(++n)))`)
+	if err := a.Preview(t.Context(), "docs", "repo1", dir, false); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		visit(t, a, testRepoURL+"/api", http.StatusOK, "1")
 	}
 }

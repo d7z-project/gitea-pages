@@ -17,6 +17,8 @@ import (
 	"github.com/dgraph-io/badger/v4"
 	"gopkg.d7z.net/gitea-pages/internal/giteasync"
 	"gopkg.d7z.net/gitea-pages/internal/httpserver"
+	"gopkg.d7z.net/gitea-pages/internal/script"
+	"gopkg.d7z.net/gitea-pages/internal/script/goja"
 	"gopkg.d7z.net/middleware/cache"
 	"gopkg.d7z.net/middleware/kv"
 	"gopkg.d7z.net/middleware/lock"
@@ -47,6 +49,7 @@ type App struct {
 	debug       cache.Cache
 	proxies     *httpserver.TrustedProxyPolicy
 	errorPage   *template.Template
+	assets      *os.Root
 
 	mu                            sync.RWMutex
 	sites                         map[int64]giteasync.Site
@@ -65,16 +68,18 @@ type App struct {
 	interrupted                   bool
 	fault                         bool
 
-	closers     []func() error
-	ctx         context.Context
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
-	scripts     scriptPool
-	staticFiles staticCache
-	preview     bool
+	closers       []func() error
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	scripts       *script.Pool
+	staticFiles   staticCache
+	preview       bool
+	previewFailed bool
 }
 
 type Options struct {
+	Engines             map[string]script.Engine
 	Preview             bool
 	EphemeralScriptData bool
 	Debug               bool
@@ -101,6 +106,10 @@ func Open(cfg Config, options Options) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("server.trusted_proxies: %w", err)
 	}
+	engines := map[string]script.Engine{"goja": goja.Engine{}}
+	for name, engine := range options.Engines {
+		engines[name] = engine
+	}
 	a := &App{
 		cfg: cfg, errorPage: errorPage, proxies: proxies, preview: options.Preview,
 		sites:    make(map[int64]giteasync.Site),
@@ -109,13 +118,7 @@ func Open(cfg Config, options Options) (*App, error) {
 		retired:  make(map[*activeRelease]struct{}),
 		releases: releaseStore{pins: make(map[string]int), entries: make(map[string]storedRelease)},
 		wake:     make(chan struct{}, 1),
-		scripts: scriptPool{
-			maxInstances: cfg.Scripts.MaxInstances,
-			idleTimeout:  cfg.Scripts.IdleTimeout,
-			instances:    make(map[*scriptInstance]*scriptService),
-			residents:    make(map[*scriptService]struct{}),
-			wake:         make(chan struct{}, 1), validation: make(chan struct{}, 1),
-		},
+		scripts:  script.NewPool(engines, cfg.Scripts.Limits, cfg.Scripts.MaxInstances, *cfg.Scripts.IdleTimeout),
 	}
 	a.ctx, a.cancel = context.WithCancel(context.Background())
 	if err = a.openResources(options); err != nil {
@@ -123,11 +126,19 @@ func Open(cfg Config, options Options) (*App, error) {
 		a.closeResources()
 		return nil, err
 	}
-	a.wg.Go(func() { a.scripts.run(a.ctx) })
+	a.wg.Go(func() { a.scripts.Run(a.ctx) })
 	return a, nil
 }
 
 func (a *App) openResources(options Options) error {
+	if dir := a.cfg.Server.Assets.Directory; dir != "" {
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return fmt.Errorf("server.assets.directory: %w", err)
+		}
+		a.assets = root
+		a.closers = append(a.closers, root.Close)
+	}
 	if !a.preview {
 		data, err := os.ReadFile(a.cfg.Gitea.InstanceTokenFile)
 		if err != nil {

@@ -2,17 +2,17 @@ package goja
 
 import (
 	"fmt"
-	"log/slog"
 
 	"github.com/dop251/goja"
+	"gopkg.d7z.net/gitea-pages/internal/script"
 )
 
 const maxScopeTimers = 1024
 
-func (s *Service) installTimers(vm *goja.Runtime) error {
+func (s *instance) installTimers(vm *goja.Runtime) error {
 	// Both indexes are used only on the VM loop. Clearing a returned handle
 	// can happen in another request scope.
-	owners := make(map[*goja.Object]*requestScope)
+	owners := make(map[*goja.Object]*executionScope)
 	for _, names := range [...]struct{ start, stop string }{
 		{"setTimeout", "clearTimeout"},
 		{"setInterval", "clearInterval"},
@@ -24,17 +24,14 @@ func (s *Service) installTimers(vm *goja.Runtime) error {
 			return fmt.Errorf("missing timer functions %s/%s", names.start, names.stop)
 		}
 		if err := vm.Set(names.start, func(call goja.FunctionCall) goja.Value {
-			scope := s.runtime.current
+			scope := s.scopes.current
 			if scope == nil || !s.active.Load() || scope.Err() != nil {
-				panic(vm.NewTypeError("timers require an active service"))
+				panic(argumentError(vm, "timers require an active service"))
 			}
-			if len(scope.timers) >= maxScopeTimers {
-				panic(vm.NewTypeError("timer limit exceeded"))
+			if len(scope.timers) >= maxScopeTimers || len(owners) >= 16384 {
+				panic(hostError(vm, fmt.Errorf("timer limit exceeded: %w", script.ErrLimit)))
 			}
-			fn, ok := goja.AssertFunction(call.Argument(0))
-			if !ok {
-				panic(vm.NewTypeError("timer requires a function"))
-			}
+			fn := requireCallback(vm, "timer", call.Argument(0))
 			var handle *goja.Object
 			args := append([]goja.Value(nil), call.Arguments...)
 			args[0] = vm.ToValue(func(c goja.FunctionCall) goja.Value {
@@ -44,16 +41,14 @@ func (s *Service) installTimers(vm *goja.Runtime) error {
 				}
 				if scope.Err() == nil {
 					s.run(scope, func() {
-						if _, err := fn(c.This, c.Arguments...); err != nil {
-							slog.Warn("script timer failed", "error", err)
-						}
+						scope.invokeCallback(vm, names.start, fn, c.This, c.Arguments...)
 					})
 				}
 				return goja.Undefined()
 			})
 			value, err := schedule(call.This, args...)
 			if err != nil {
-				panic(vm.NewGoError(err))
+				panic(hostError(vm, err))
 			}
 			handle = value.ToObject(vm)
 			if scope.timers == nil {
@@ -76,17 +71,14 @@ func (s *Service) installTimers(vm *goja.Runtime) error {
 			return err
 		}
 		if err := vm.Set(names.stop, func(call goja.FunctionCall) goja.Value {
-			value, err := cancel(call.This, call.Arguments...)
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
 			if handle, ok := call.Argument(0).(*goja.Object); ok {
 				if scope := owners[handle]; scope != nil {
+					scope.timers[handle]()
 					delete(scope.timers, handle)
 					delete(owners, handle)
 				}
 			}
-			return value
+			return goja.Undefined()
 		}); err != nil {
 			return err
 		}

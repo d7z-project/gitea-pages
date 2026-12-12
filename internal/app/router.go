@@ -2,33 +2,27 @@ package app
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"log/slog"
-	"net"
-	"net/http"
-	"net/url"
-	"path"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"gopkg.d7z.net/gitea-pages/internal/giteasync"
-	"gopkg.d7z.net/gitea-pages/internal/httpserver"
 )
+
+const pagesPrefix = "/@gitea-pages"
 
 type routeKey struct{ host, mount string }
 
 type routeTable struct {
-	// byRepo includes unserved routes so maintenance can detect resolved conflicts.
-	byRepo         map[int64]routeAccess
+	byRepo         map[int64]repoRoutes
 	entries        map[routeKey]routeEntry
 	refreshAt      time.Time
 	previewMount   string
 	previewRelease *activeRelease
 	ready          bool
 }
+
+// An address can be authorized before a matching release is ready.
+type repoRoutes struct{ authorized, published routeAccess }
 
 type routeAccess struct{ standard, custom bool }
 
@@ -60,10 +54,23 @@ func (table *routeTable) match(host, requestPath string) (routeEntry, string, bo
 	return entry, "", ok
 }
 
+// Routes are sorted by descending path length when the release is prepared.
+func (p *sitePlan) matchRoute(name string) (route, string) {
+	for _, rule := range p.Routes {
+		if rule.Path == "/" {
+			return rule, name
+		}
+		if boundary(name, rule.Path) {
+			return rule, strings.TrimPrefix(name, rule.Path)
+		}
+	}
+	return route{}, ""
+}
+
 func siteRoutes(site giteasync.Site, root string, custom bool) (standard, domain routeKey) {
 	// validateRoot canonicalizes the sync root to scheme://host.
 	_, rootHost, _ := strings.Cut(root, "://")
-	if host, mount, ok := giteasync.DefaultSiteRoute(site, rootHost); ok && !reserved(mount) {
+	if host, mount, ok := giteasync.DefaultSiteRoute(site, rootHost); ok && mount != pagesPrefix && !reserved(mount) {
 		standard = routeKey{host, mount}
 	}
 	if custom && site.CustomDomain != nil {
@@ -101,7 +108,7 @@ func (a *App) routeIndexLocked(now time.Time) *routeTable {
 	if !next.ready {
 		return next
 	}
-	next.byRepo = make(map[int64]routeAccess, len(a.sites))
+	next.byRepo = make(map[int64]repoRoutes, len(a.sites))
 	next.entries = make(map[routeKey]routeEntry, len(a.sites))
 	requireTXT := a.syncState.RequireTXT || a.txtRestricted
 	for id := range a.sites {
@@ -124,19 +131,23 @@ func (a *App) routeIndexLocked(now time.Time) *routeTable {
 	return next
 }
 
+// A release may keep serving an unchanged address during an update.
+func (v activeVersion) matchingRoutes(site giteasync.Site, root string) routeAccess {
+	if v.Site.OwnerName != site.OwnerName {
+		return routeAccess{}
+	}
+	return routeAccess{
+		standard: v.Default && v.Root == root && v.Site.RepoName == site.RepoName,
+		custom:   v.Custom && sameDomain(v.Site, site),
+	}
+}
+
 func (a *App) storeRoutesLocked(next *routeTable) {
 	old := a.routes.Load()
 	for key, entry := range next.entries {
 		if entry.repo == 0 {
 			continue
 		}
-		access := next.byRepo[entry.repo]
-		if entry.customDomainID == 0 {
-			access.standard = true
-		} else {
-			access.custom = true
-		}
-		next.byRepo[entry.repo] = access
 		if old != nil {
 			if previous := old.entries[key]; previous.repo == entry.repo && previous.customDomainID == entry.customDomainID {
 				entry.ctx, entry.cancel = previous.ctx, previous.cancel
@@ -145,14 +156,25 @@ func (a *App) storeRoutesLocked(next *routeTable) {
 		if entry.ctx == nil {
 			entry.ctx, entry.cancel = context.WithCancel(a.ctx)
 		}
-		site := a.effectiveSiteLocked(entry.repo)
-		if release := a.active[entry.repo]; release != nil && release.version.Site.OwnerName == site.OwnerName {
-			version := release.version
-			if entry.customDomainID != 0 && version.Custom && sameDomain(version.Site, site) ||
-				entry.customDomainID == 0 && version.Default && version.Root == a.syncState.Root && version.Site.RepoName == site.RepoName {
-				entry.release = release
-			}
+		release := a.active[entry.repo]
+		var available routeAccess
+		if release != nil {
+			available = release.version.matchingRoutes(a.effectiveSiteLocked(entry.repo), a.syncState.Root)
 		}
+		routes := next.byRepo[entry.repo]
+		published := available.standard
+		if entry.customDomainID == 0 {
+			routes.authorized.standard = true
+			routes.published.standard = published
+		} else {
+			published = available.custom
+			routes.authorized.custom = true
+			routes.published.custom = published
+		}
+		if published {
+			entry.release = release
+		}
+		next.byRepo[entry.repo] = routes
 		next.entries[key] = entry
 	}
 	a.routes.Store(next)
@@ -163,6 +185,17 @@ func (a *App) storeRoutesLocked(next *routeTable) {
 			}
 		}
 	}
+	if !next.ready {
+		return
+	}
+	for id, v := range a.active {
+		routes := next.byRepo[id].published
+		if routes.standard || routes.custom {
+			v.publishServices()
+		} else if v.published {
+			a.withdrawLocked(id)
+		}
+	}
 }
 
 func (a *App) refreshRoutesLocked(now time.Time) {
@@ -170,184 +203,4 @@ func (a *App) refreshRoutesLocked(now time.Time) {
 	if current == nil || current.ready != a.readyLocked() || !current.refreshAt.IsZero() && !now.Before(current.refreshAt) {
 		a.storeRoutesLocked(a.routeIndexLocked(now))
 	}
-}
-
-func validatePath(r *http.Request) (string, error) {
-	raw := r.URL.EscapedPath()
-	low := strings.ToLower(raw)
-	if raw == "" || raw[0] != '/' || strings.Contains(low, "%2f") || strings.Contains(low, "%5c") {
-		return "", errors.New("invalid request path")
-	}
-	value, err := url.PathUnescape(raw)
-	if err != nil || strings.ContainsAny(value, "\\\x00") || strings.Contains(value, "//") {
-		return "", errors.New("invalid request path")
-	}
-	for piece := range strings.SplitSeq(value, "/") {
-		if piece == "." || piece == ".." {
-			return "", errors.New("invalid request path")
-		}
-	}
-	return value, nil
-}
-
-func requestHostname(authority string) string {
-	if strings.HasPrefix(authority, "[") {
-		return ""
-	}
-	host := authority
-	if h, p, err := net.SplitHostPort(host); err == nil {
-		if port, err := strconv.ParseUint(p, 10, 16); err != nil || port == 0 {
-			return ""
-		}
-		host = h
-	}
-	return normalizeHost(host)
-}
-
-func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	r = httpserver.WithErrorPage(r, a.errorPage)
-	id := uuid.NewString()
-	w.Header().Set("X-Request-ID", id)
-	info := httpserver.ResolveRequestInfo(r, a.proxies)
-	host := ""
-	if !a.preview {
-		host = requestHostname(info.Host)
-	}
-	name, err := validatePath(r)
-	if err != nil || !a.preview && host == "" {
-		httpserver.Error(w, r, "invalid host or path", http.StatusBadRequest)
-		return
-	}
-	if reserved(name) {
-		httpserver.Error(w, r, "Page not found.", http.StatusNotFound)
-		return
-	}
-	if a.debug != nil {
-		started := time.Now()
-		observed := &observedWriter{ResponseWriter: w, sample: make([]byte, 0, 4096)}
-		defer func() {
-			payload := fmt.Sprintf("%s %s\nstatus=%d duration=%s bytes=%d\n%s", r.Method, name, observed.status, time.Since(started), observed.bytes, observed.sample)
-			if err := a.debug.Put(a.ctx, id, nil, strings.NewReader(payload), diagnosticTTL); err != nil {
-				slog.Debug("debug sample unavailable", "request_id", id)
-			}
-		}()
-		w = observed
-	}
-	for {
-		routes := a.routes.Load()
-		if routes == nil || !routes.ready {
-			httpserver.Error(w, r, "site synchronization unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		e, prefix, ok := routes.match(host, name)
-		if !ok || e.release == nil && e.repo == 0 {
-			httpserver.Error(w, r, "Page not found.", http.StatusNotFound)
-			return
-		}
-		if e.release == nil {
-			httpserver.Error(w, r, "site unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		if !e.release.retain() {
-			continue
-		}
-		defer e.release.refs.Done()
-		ctx, cancel := context.WithCancel(r.Context())
-		defer cancel()
-		if e.ctx != nil {
-			stopEntry := context.AfterFunc(e.ctx, cancel)
-			defer stopEntry()
-		}
-		stopRelease := context.AfterFunc(e.release.ctx, cancel)
-		defer stopRelease()
-		if e.ctx != nil && e.ctx.Err() != nil || e.release.ctx.Err() != nil {
-			cancel()
-			httpserver.Error(w, r, "site unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		r = r.Clone(httpserver.ContextWithRequestInfo(ctx, info))
-		r.Header.Set("X-Request-ID", id)
-		r.Host = info.Host
-		if prefix != "" && name == prefix {
-			redirectDir(w, r)
-			return
-		}
-		a.serveSite(w, r, e.release, prefix, strings.TrimPrefix(name, prefix))
-		return
-	}
-}
-
-func (a *App) serveSite(w http.ResponseWriter, r *http.Request, v *activeRelease, base, name string) {
-	if name == "" {
-		name = "/"
-	}
-	var sw http.ResponseWriter
-	var allowed bool
-	if a.preview {
-		sw, allowed = httpserver.ApplyPreviewSecurity(w, r)
-	} else {
-		sw, allowed = httpserver.ApplySecurity(w, r, v.plan.Security)
-	}
-	if !allowed {
-		return
-	}
-	for _, route := range v.plan.Routes {
-		if route.Path != "/" && !boundary(name, route.Path) {
-			continue
-		}
-		target := name
-		mount := base
-		if route.Path != "/" {
-			target = strings.TrimPrefix(name, route.Path)
-			mount += route.Path
-		}
-		if route.Static != nil {
-			a.serveStatic(sw, r, v, *route.Static, target)
-			return
-		}
-		if target == "" {
-			target = "/"
-		}
-		svc := v.services[route.Service]
-		if svc == nil {
-			httpserver.Error(sw, r, "script service unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		if r.ContentLength > a.cfg.Server.MaxRequestBodyBytes {
-			httpserver.Error(sw, r, "request too large", http.StatusRequestEntityTooLarge)
-			return
-		}
-		// Replace client-supplied values with route metadata owned by this handler.
-		r.Header.Set("X-Pages-Route", target)
-		r.Header.Set("X-Pages-Mount", mount)
-		if r.Body == nil {
-			r.Body = http.NoBody
-		}
-		r.Body = http.MaxBytesReader(sw, r.Body, a.cfg.Server.MaxRequestBodyBytes)
-		startup, cancel := context.WithTimeout(r.Context(), scriptStartTimeout)
-		inst, err := svc.acquire(startup)
-		cancel()
-		if err != nil {
-			if r.Context().Err() == nil {
-				sw.Header().Set("Retry-After", "1")
-				httpserver.Error(sw, r, "script service unavailable", http.StatusServiceUnavailable)
-			}
-			return
-		}
-		defer svc.release(inst)
-		if r.Context().Err() == nil {
-			inst.engine.ServeHTTP(sw, r)
-		}
-		return
-	}
-	httpserver.Error(sw, r, "Page not found.", http.StatusNotFound)
-}
-
-func redirectDir(w http.ResponseWriter, r *http.Request) {
-	relative := "./" + path.Base(r.URL.EscapedPath()) + "/"
-	if r.URL.RawQuery != "" {
-		relative += "?" + r.URL.RawQuery
-	}
-	w.Header().Set("Location", relative)
-	w.WriteHeader(http.StatusPermanentRedirect)
 }

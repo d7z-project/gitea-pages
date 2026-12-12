@@ -1,16 +1,33 @@
 <!doctype html>
 <html lang="zh-CN">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Storage Example</title>
-</head>
-<body>
-<h1>Storage Example</h1>
-<p>使用 <code>storage.child("notes")</code> 打开相对命名空间。</p>
-<p><a href="./storage">GET /storage</a> 查看当前 repo 的 storage 状态。</p>
-<p><a href="./storage/write">GET /storage/write</a> 写入并返回当前内容。</p>
-<p><a href="./storage/manage">GET /storage/manage</a> 复制文件并读取副本，查看 <code>copy</code> 和重命名后的文件信息。</p>
-<p><a href="./storage/stream">GET /storage/stream</a> 使用 <code>openWritable/openReadable</code> 演示流式读写。</p>
-</body>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>仓库存储示例</title>
+<style>
+    :root { color-scheme: light dark; font: 1rem/1.6 system-ui, sans-serif; }
+    body { max-width: 42rem; margin: 2rem auto; padding: 0 1rem; overflow-wrap: anywhere; }
+    h1 { font-size: clamp(1.5rem, 5vw, 2rem); margin-bottom: .5rem; }
+    p { margin: 0 0 1.5rem; }
+    nav a {
+        display: grid;
+        grid-template-columns: 12rem 1fr;
+        gap: .25rem 1rem;
+        padding: 1rem 0;
+        border-top: 1px solid color-mix(in srgb, CanvasText 20%, Canvas);
+        text-decoration: none;
+    }
+    nav code { text-decoration: underline; text-underline-offset: .2em; }
+    span { color: CanvasText; }
+    @media (max-width: 36rem) { nav a { grid-template-columns: 1fr; } }
+</style>
+<main>
+    <h1>仓库存储</h1>
+    <p>这些操作使用 <code>storage.child("notes")</code>。</p>
+    <nav aria-label="存储示例">
+        <a href="./storage"><code>GET /storage</code><span>查看文件列表和当前内容</span></a>
+        <a href="./storage/write"><code>GET /storage/write</code><span>写入文件并读取最新内容</span></a>
+        <a href="./storage/manage"><code>GET /storage/manage</code><span>复制、重命名并查看文件信息</span></a>
+        <a href="./storage/stream"><code>GET /storage/stream</code><span>分块写入，从指定位置开始读取</span></a>
+    </nav>
+</main>
 </html>

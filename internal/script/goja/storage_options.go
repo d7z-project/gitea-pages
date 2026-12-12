@@ -1,188 +1,96 @@
 package goja
 
 import (
-	"errors"
 	"os"
-	"path"
-	"strings"
 
 	"github.com/dop251/goja"
-	mwstorage "gopkg.d7z.net/middleware/storage"
+	"gopkg.d7z.net/gitea-pages/internal/script"
 )
 
-type storageWriteOptions struct {
-	mkdir    bool
-	mode     os.FileMode
-	create   bool
-	truncate bool
-}
-
-type storageMkdirOptions struct {
-	recursive bool
-	mode      os.FileMode
-}
-
-type storageReaddirOptions struct {
-	withFileTypes bool
-	recursive     bool
-}
-
-type storageRmOptions struct {
-	recursive bool
-	force     bool
+type directoryOptions struct {
+	recursive, withFileTypes bool
 }
 
 func storageRequiredPath(value goja.Value, allowRoot bool) (string, error) {
 	if isNilish(value) {
-		return "", errors.New("path is required")
+		return "", invalidArgument("path is required")
 	}
-	return storagePath(value.String(), allowRoot)
+	return script.StoragePath(value.String(), allowRoot)
 }
 
 func storageRequiredPathPair(first, second goja.Value, missingErr string) (string, string, error) {
 	if isNilish(first) || isNilish(second) {
-		return "", "", errors.New(missingErr)
+		return "", "", invalidArgument(missingErr)
 	}
-	firstPath, err := storagePath(first.String(), false)
+	firstPath, err := script.StoragePath(first.String(), false)
 	if err != nil {
 		return "", "", err
 	}
-	secondPath, err := storagePath(second.String(), false)
+	secondPath, err := script.StoragePath(second.String(), false)
 	return firstPath, secondPath, err
 }
 
-func parseStorageEncoding(vm *goja.Runtime, value goja.Value) (string, error) {
-	if isNilish(value) {
-		return "", nil
+func readFileArgs(path, options goja.Value) (string, bool, error) {
+	target, err := storageRequiredPath(path, false)
+	if err != nil {
+		return "", false, err
 	}
-	if exported, ok := value.Export().(string); ok {
-		if exported == "utf8" {
-			return exported, nil
+	var encoding string
+	if text, ok := options.(goja.String); ok {
+		encoding = text.String()
+	} else {
+		obj, err := optionsObject(options)
+		if err != nil {
+			return "", false, err
 		}
-		return "", errors.New("unsupported encoding")
-	}
-	obj, ok := valueObject(vm, value)
-	if !ok {
-		return "", errors.New("unsupported encoding")
-	}
-	encoding, ok := objectString(obj, "encoding")
-	if !ok || encoding == "" {
-		return "", nil
+		encoding, _ = objectString(obj, "encoding")
+		if encoding == "" {
+			return target, false, nil
+		}
 	}
 	if encoding != "utf8" {
-		return "", errors.New("unsupported encoding")
+		return "", false, invalidArgument("unsupported encoding")
 	}
-	return encoding, nil
+	return target, true, nil
 }
 
-func parseStorageWriteOptions(vm *goja.Runtime, value goja.Value) (storageWriteOptions, error) {
-	options := storageWriteOptions{
-		mode:     0o644,
-		create:   true,
-		truncate: true,
-	}
-	if isNilish(value) {
-		return options, nil
-	}
-	obj, ok := valueObject(vm, value)
-	if !ok {
-		return options, errors.New("invalid write options")
-	}
-	if encoding, ok := objectString(obj, "encoding"); ok {
-		if encoding != "" && encoding != "utf8" {
-			return options, errors.New("unsupported encoding")
+func readDirArgs(path, options goja.Value) (string, directoryOptions, error) {
+	target := "."
+	var err error
+	if !isNilish(path) {
+		target, err = script.StoragePath(path.String(), true)
+		if err != nil {
+			return "", directoryOptions{}, err
 		}
 	}
-	if mkdir, ok := objectBool(obj, "mkdir"); ok {
-		options.mkdir = mkdir
+	obj, err := optionsObject(options)
+	if err != nil {
+		return "", directoryOptions{}, err
 	}
+	var opts directoryOptions
+	opts.recursive, _ = objectBool(obj, "recursive")
+	opts.withFileTypes, _ = objectBool(obj, "withFileTypes")
+	return target, opts, nil
+}
+
+func parseWriteOptions(value goja.Value) (script.WriteOptions, error) {
+	options := script.WriteOptions{Mode: 0o644, Create: true, Truncate: true}
+	obj, err := optionsObject(value)
+	if obj == nil {
+		return options, err
+	}
+	if encoding, _ := objectString(obj, "encoding"); encoding != "" && encoding != "utf8" {
+		return options, invalidArgument("unsupported encoding")
+	}
+	options.Mkdir, _ = objectBool(obj, "mkdir")
 	if create, ok := objectBool(obj, "create"); ok {
-		options.create = create
+		options.Create = create
 	}
 	if truncate, ok := objectBool(obj, "truncate"); ok {
-		options.truncate = truncate
+		options.Truncate = truncate
 	}
 	if mode, ok := objectInt64(obj, "mode"); ok && mode > 0 {
-		options.mode = os.FileMode(mode)
+		options.Mode = os.FileMode(mode)
 	}
 	return options, nil
-}
-
-func parseStorageMkdirOptions(vm *goja.Runtime, value goja.Value) (storageMkdirOptions, error) {
-	options := storageMkdirOptions{mode: 0o755}
-	if isNilish(value) {
-		return options, nil
-	}
-	obj, ok := valueObject(vm, value)
-	if !ok {
-		return options, errors.New("invalid mkdir options")
-	}
-	if recursive, ok := objectBool(obj, "recursive"); ok {
-		options.recursive = recursive
-	}
-	if mode, ok := objectInt64(obj, "mode"); ok && mode > 0 {
-		options.mode = os.FileMode(mode)
-	}
-	return options, nil
-}
-
-func parseStorageReaddirOptions(vm *goja.Runtime, value goja.Value) (storageReaddirOptions, error) {
-	options := storageReaddirOptions{}
-	if isNilish(value) {
-		return options, nil
-	}
-	obj, ok := valueObject(vm, value)
-	if !ok {
-		return options, errors.New("invalid readdir options")
-	}
-	if withFileTypes, ok := objectBool(obj, "withFileTypes"); ok {
-		options.withFileTypes = withFileTypes
-	}
-	if recursive, ok := objectBool(obj, "recursive"); ok {
-		options.recursive = recursive
-	}
-	return options, nil
-}
-
-func parseStorageRmOptions(vm *goja.Runtime, value goja.Value) (storageRmOptions, error) {
-	options := storageRmOptions{}
-	if isNilish(value) {
-		return options, nil
-	}
-	obj, ok := valueObject(vm, value)
-	if !ok {
-		return options, errors.New("invalid rm options")
-	}
-	if recursive, ok := objectBool(obj, "recursive"); ok {
-		options.recursive = recursive
-	}
-	if force, ok := objectBool(obj, "force"); ok {
-		options.force = force
-	}
-	return options, nil
-}
-
-func storagePath(raw string, allowRoot bool) (string, error) {
-	raw = strings.ReplaceAll(raw, "\\", "/")
-	if raw == "" || raw == "." || raw == "/" {
-		if allowRoot {
-			return ".", nil
-		}
-		return "", errors.New("storage root path is not allowed")
-	}
-	raw = strings.TrimPrefix(raw, "/")
-	raw = strings.TrimSuffix(raw, "/")
-	if raw == "" {
-		if allowRoot {
-			return ".", nil
-		}
-		return "", errors.New("storage root path is not allowed")
-	}
-	parts := strings.Split(raw, "/")
-	for _, part := range parts {
-		if part == "" || part == "." || part == ".." {
-			return "", mwstorage.ErrInvalidPath
-		}
-	}
-	return path.Join(parts...), nil
 }

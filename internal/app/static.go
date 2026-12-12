@@ -2,10 +2,9 @@ package app
 
 import (
 	"context"
-	"fmt"
 	"io"
+	"mime"
 	"net/http"
-	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -57,21 +56,19 @@ func (c *staticCache) populate(ctx context.Context, key string, file io.ReadSeek
 	}
 	c.loading[key] = pending
 	c.mu.Unlock()
-	err := c.content.Put(ctx, key, nil, &cancelReader{context: ctx, from: file}, c.ttl)
+	err := c.content.Put(ctx, key, nil, &contextReader{ctx: ctx, ReadSeeker: file}, c.ttl)
 	c.mu.Lock()
 	delete(c.loading, key)
 	close(pending)
 	<-c.fills
 	c.mu.Unlock()
-	if err != nil {
-		_, _ = file.Seek(0, io.SeekStart)
-		return nil
+	if err == nil {
+		if entry, err := c.content.Get(ctx, key); err == nil {
+			return entry
+		}
 	}
-	entry, _ := c.content.Get(ctx, key)
-	if entry == nil {
-		_, _ = file.Seek(0, io.SeekStart)
-	}
-	return entry
+	_, _ = file.Seek(0, io.SeekStart)
+	return nil
 }
 
 func (a *App) serveStatic(w http.ResponseWriter, r *http.Request, release *activeRelease, cfg staticConfig, name string) {
@@ -80,44 +77,68 @@ func (a *App) serveStatic(w http.ResponseWriter, r *http.Request, release *activ
 		httpserver.Error(w, r, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	site := release.version.Site
+	if a.preview {
+		cfg.CacheControl = "no-cache"
+	}
 	mount := staticMount{
-		cache: &a.staticFiles, files: release.static[cfg.Root], digest: site.TarGzSHA256,
-		cachePrefix: strconv.FormatInt(site.RepoID, 10) + "/" + site.TarGzSHA256 + "/" + cfg.Root + "\x00",
+		cache: &a.staticFiles, files: release.static[cfg.Root], config: cfg,
+		cachePrefix: release.cachePrefix + cfg.Root + "\x00",
 	}
 	rel := strings.TrimPrefix(name, "/")
 	if rel == "" {
 		rel = "."
 	}
-	if mount.serve(w, r, rel, cfg.Index, strings.HasSuffix(name, "/"), http.StatusOK) {
+	trailingSlash := strings.HasSuffix(name, "/")
+	if trailingSlash {
+		rel = path.Join(rel, cfg.Index)
+	}
+	if mount.serve(w, r, rel, !trailingSlash, http.StatusOK) {
 		return
 	}
-	if cfg.SPA != "" && path.Ext(name) == "" && strings.Contains(r.Header.Get("Accept"), "text/html") && mount.serve(w, r, cfg.SPA, "", false, http.StatusOK) {
-		return
+	if cfg.SPA != "" && path.Ext(name) == "" {
+		httpserver.AddVaryHeader(w.Header(), "Accept")
+		if acceptsHTML(r.Header) && mount.serve(w, r, cfg.SPA, false, http.StatusOK) {
+			return
+		}
 	}
-	if cfg.NotFound != "" && mount.serve(w, r, cfg.NotFound, "", false, http.StatusNotFound) {
+	if cfg.NotFound != "" && mount.serve(w, r, cfg.NotFound, false, http.StatusNotFound) {
 		return
 	}
 	httpserver.Error(w, r, "Page not found.", http.StatusNotFound)
 }
 
-type staticMount struct {
-	cache               *staticCache
-	files               storage.Storage
-	digest, cachePrefix string
+// SPA fallback requires an explicit HTML media range so API and asset requests keep their 404.
+func acceptsHTML(headers http.Header) bool {
+	for _, line := range headers.Values("Accept") {
+		for item := range strings.SplitSeq(line, ",") {
+			media, params, err := mime.ParseMediaType(item)
+			if err != nil || media != "text/html" {
+				continue
+			}
+			raw, ok := params["q"]
+			if !ok {
+				return true
+			}
+			if q, err := strconv.ParseFloat(raw, 64); err == nil && q > 0 && q <= 1 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
-func (m staticMount) serve(w http.ResponseWriter, r *http.Request, name, index string, trailingSlash bool, status int) bool {
-	if reserved(name) {
-		return false
-	}
-	lookup := name
-	if index != "" && trailingSlash {
-		lookup = path.Join(name, index)
-	}
-	if entry, err := m.cache.content.Get(r.Context(), m.cachePrefix+lookup); err == nil {
+type staticMount struct {
+	cache       *staticCache
+	files       storage.Storage
+	config      staticConfig
+	cachePrefix string
+}
+
+func (m staticMount) serve(w http.ResponseWriter, r *http.Request, name string, redirectDirectory bool, status int) bool {
+	key := m.cachePrefix + name
+	if entry, err := m.cache.content.Get(r.Context(), key); err == nil {
 		defer func() { _ = entry.Close() }()
-		m.write(w, r, entry, lookup, status)
+		m.write(w, r, entry, name, key, status)
 		return true
 	}
 
@@ -130,29 +151,25 @@ func (m staticMount) serve(w http.ResponseWriter, r *http.Request, name, index s
 	if err != nil {
 		return false
 	}
-	if info.IsDir() && index != "" {
-		if !trailingSlash {
-			redirectDir(w, r)
-			return true
-		}
-		return m.serve(w, r, lookup, "", false, status)
+	if info.IsDir() && redirectDirectory {
+		redirectDir(w, r)
+		return true
 	}
 	if !info.Mode().IsRegular() {
 		return false
 	}
 	var content io.ReadSeeker = f
 	if info.Size() <= m.cache.maxFileBytes && r.Method == http.MethodGet && r.Header.Get("Range") == "" {
-		if entry := m.cache.populate(r.Context(), m.cachePrefix+name, f); entry != nil {
+		if entry := m.cache.populate(r.Context(), key, f); entry != nil {
 			defer func() { _ = entry.Close() }()
 			content = entry
 		}
 	}
-	m.write(w, r, content, name, status)
+	m.write(w, r, content, name, key, status)
 	return true
 }
 
-func (m staticMount) write(w http.ResponseWriter, r *http.Request, content io.ReadSeeker, name string, status int) {
-	w.Header().Set("Cache-Control", "no-cache")
+func (m staticMount) write(w http.ResponseWriter, r *http.Request, content io.ReadSeeker, name, key string, status int) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	controller := http.NewResponseController(w)
 	deadlineSet := make(chan struct{})
@@ -167,14 +184,14 @@ func (m staticMount) write(w http.ResponseWriter, r *http.Request, content io.Re
 			_ = controller.SetWriteDeadline(time.Time{})
 		}
 	}()
-	reader := &cancelReader{context: r.Context(), from: content}
+	reader := &contextReader{ctx: r.Context(), ReadSeeker: content}
 	if status == http.StatusNotFound {
+		w.Header().Set("Cache-Control", "no-store")
 		size, err := content.Seek(0, io.SeekEnd)
-		if err != nil {
-			httpserver.Error(w, r, "static page unavailable", http.StatusInternalServerError)
-			return
+		if err == nil {
+			_, err = content.Seek(0, io.SeekStart)
 		}
-		if _, err = content.Seek(0, io.SeekStart); err != nil {
+		if err != nil {
 			httpserver.Error(w, r, "static page unavailable", http.StatusInternalServerError)
 			return
 		}
@@ -186,42 +203,27 @@ func (m staticMount) write(w http.ResponseWriter, r *http.Request, content io.Re
 		}
 		return
 	}
-	w.Header().Set("ETag", fmt.Sprintf("%q", m.digest+"/"+url.PathEscape(name)))
-	http.ServeContent(&staticFileWriter{ResponseWriter: w, request: r}, r, path.Base(name), time.Time{}, reader)
-}
-
-type staticFileWriter struct {
-	http.ResponseWriter
-	request   *http.Request
-	errorSent bool
-}
-
-func (w *staticFileWriter) WriteHeader(status int) {
-	if status < 400 {
-		w.ResponseWriter.WriteHeader(status)
-		return
+	policy := m.config.CacheControl
+	if policy == "" {
+		ext := strings.ToLower(path.Ext(name))
+		if name == m.config.SPA || path.Base(name) == m.config.Index || ext == ".html" || ext == ".htm" {
+			policy = "public, no-cache"
+		} else {
+			policy = "public, max-age=300, must-revalidate"
+		}
 	}
-	w.errorSent = true
-	httpserver.Error(w.ResponseWriter, w.request, http.StatusText(status), status)
+	w.Header().Set("Cache-Control", policy)
+	httpserver.ServeSiteFile(w, r, path.Base(name), key, reader)
 }
 
-func (w *staticFileWriter) Write(p []byte) (int, error) {
-	if w.errorSent {
-		// ServeContent can write its plain-text error body after WriteHeader.
-		return len(p), nil
-	}
-	return w.ResponseWriter.Write(p)
+type contextReader struct {
+	io.ReadSeeker
+	ctx context.Context
 }
 
-type cancelReader struct {
-	context context.Context
-	from    io.ReadSeeker
-}
-
-func (r *cancelReader) Read(b []byte) (int, error) {
-	if err := r.context.Err(); err != nil {
+func (r *contextReader) Read(b []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
 		return 0, err
 	}
-	return r.from.Read(b)
+	return r.ReadSeeker.Read(b)
 }
-func (r *cancelReader) Seek(o int64, w int) (int64, error) { return r.from.Seek(o, w) }

@@ -16,7 +16,7 @@ main {
 
 h1 {
     margin: 0;
-    font-size: clamp(1.8rem, 5vw, 2.75rem);
+    font-size: clamp(1.6rem, 5vw, 2.25rem);
     line-height: 1.15;
 }
 
@@ -41,9 +41,10 @@ code { overflow-wrap: anywhere; }
     padding: 1rem;
 }
 
-.location, .entry-info { min-width: 0; }
+.location, .entry-info, form { min-width: 0; }
+.location { flex: 1 1 12rem; }
 .entry-info { flex: 1 1 15rem; }
-.entry-name { display: block; font-size: 1rem; font-weight: 650; }
+.entry-name { display: block; font: 600 .95rem/1.5 system-ui, sans-serif; }
 .meta { display: block; margin-top: .2rem; }
 
 .actions {
@@ -86,6 +87,18 @@ input {
     background: #fff;
 }
 
+input[type="file"] { font-size: .875rem; }
+input::file-selector-button {
+    margin-right: .5rem;
+    padding: .2rem .45rem;
+    border: 0;
+    border-radius: .25rem;
+    color: #154e47;
+    background: #e4efeb;
+    font: inherit;
+    cursor: pointer;
+}
+
 button, .button {
     display: inline-flex;
     align-items: center;
@@ -99,7 +112,7 @@ button, .button {
 
 button:disabled { opacity: .5; cursor: default; }
 button:not(:disabled):hover, .button:hover { background: #eaf2ef; }
-.primary, .primary:not(:disabled):hover { background: #0c6055; border-color: #0c6055; color: #fff; }
+.primary { background: #0c6055; border-color: #0c6055; color: #fff; }
 .primary:not(:disabled):hover { background: #084b43; }
 .danger { color: #9c262f; }
 :focus-visible { outline: 2px solid #127d70; outline-offset: 2px; }
@@ -107,7 +120,9 @@ button:not(:disabled):hover, .button:hover { background: #eaf2ef; }
 #entries { list-style: none; padding: 0; margin: 0; }
 .entry + .entry { border-top: 1px solid #e2ebe7; }
 #empty, #status { padding: .75rem 1rem; margin: 0; color: #4b6264; overflow-wrap: anywhere; }
-#status[data-error] { color: #9c262f; }
+#status { background: #eff8f4; color: #175a49; font-size: .9rem; }
+#status[data-error] { color: #9c262f; background: #fff3f2; }
+.workspace[aria-busy="true"] { cursor: progress; }
 
 summary { padding: .75rem 1rem; cursor: pointer; }
 pre {
@@ -122,9 +137,18 @@ pre {
 }
 
 @media (max-width: 30rem) {
-    .location, .actions { width: 100%; }
+    main { width: calc(100% - 1.5rem); margin-block: 1.25rem; }
+    .workspace, details { margin-top: 1rem; }
+    .toolbar, .forms, .entry { padding: .75rem; }
+    .location { flex-basis: 100%; }
+    .actions { width: 100%; gap: .35rem; }
     .actions > * { flex: 1; white-space: nowrap; }
-    .actions { gap: .35rem; }
+    .field { grid-template-columns: minmax(0, 1fr) 4rem; }
+    input[type="file"] { padding-inline: .3rem; }
     button, .button { padding-inline: .5rem; }
     .entry-info { flex-basis: 100%; }
+}
+
+@media (max-width: 23rem) {
+    #upload-form .field { grid-template-columns: minmax(0, 1fr); }
 }

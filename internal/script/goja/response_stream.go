@@ -2,16 +2,18 @@ package goja
 
 import (
 	"context"
-	"errors"
+	"io"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/dop251/goja"
-	"github.com/dop251/goja_nodejs/eventloop"
+	"gopkg.d7z.net/gitea-pages/internal/script"
 )
 
 type responseChunk struct {
 	data   []byte
+	budget *script.Buffer
 	result chan error
 }
 
@@ -23,15 +25,20 @@ type responseStreamState struct {
 
 	// The VM owns the buffer until it hands the response to ServeHTTP.
 	selected     bool
-	pending      [][]byte
+	mu           sync.Mutex
+	pending      []responseChunk
 	pendingBytes int
 }
 
-func installResponseStream(vm *goja.Runtime, loop *eventloop.EventLoop, runtime *runtimeState) error {
+func (s *instance) installResponseStream(vm *goja.Runtime) error {
 	return vm.Set("createStreamResponse", func(init ...goja.Value) *goja.Object {
-		scope := runtime.current
+		scope := s.scopes.current
 		if scope == nil || scope.req == nil || scope.Err() != nil || scope.writer.IsWritten() {
-			panic(vm.NewTypeError("stream requires a live request"))
+			panic(argumentError(vm, "stream requires a live request"))
+		}
+		response := &webResponseState{owner: scope, status: http.StatusOK, headers: make(http.Header)}
+		if len(init) > 0 {
+			applyResponseInit(vm, response, init[0])
 		}
 		ctx, cancel := context.WithCancel(scope)
 		stream := &responseStreamState{
@@ -39,57 +46,59 @@ func installResponseStream(vm *goja.Runtime, loop *eventloop.EventLoop, runtime 
 			ready: make(chan struct{}), queue: make(chan responseChunk),
 		}
 		scope.streams = append(scope.streams, stream)
-		response := &webResponseState{owner: scope, status: http.StatusOK, headers: make(http.Header), stream: stream}
-		if len(init) > 0 {
-			applyResponseInit(vm, response, init[0])
-		}
+		scope.closers.AddCloser(stream.discard)
+		response.stream = stream
 
 		obj := vm.NewObject()
-		send := func(data []byte) *goja.Promise {
+		send := func(value goja.Value) *goja.Promise {
 			if ctx.Err() != nil {
-				return rejectedPromise(vm, errors.New("stream is closed"))
+				return rejectedPromise(vm, script.ErrStopped)
+			}
+			limit := s.host.Resources.Limits.MaxBufferBytes
+			if !stream.selected {
+				limit = min(limit, int64(1<<20-stream.pendingBytes))
+			}
+			b := s.host.Resources.Buffer()
+			data, err := bodyBytesFromValue(vm, value, b, limit)
+			if err != nil {
+				return rejectedPromise(vm, err)
 			}
 			if !stream.selected {
 				if len(data) == 0 {
 					return resolvedPromise(vm, goja.Undefined())
 				}
-				if len(data) > 1<<20-stream.pendingBytes || len(stream.pending) >= 256 {
-					return rejectedPromise(vm, errors.New("response stream buffer full"))
+				stream.mu.Lock()
+				defer stream.mu.Unlock()
+				if ctx.Err() != nil || len(stream.pending) >= 256 {
+					b.Release()
+					return rejectedPromise(vm, script.ErrLimit)
 				}
-				stream.pending = append(stream.pending, data)
+				stream.pending = append(stream.pending, responseChunk{data: data, budget: b})
 				stream.pendingBytes += len(data)
 				return resolvedPromise(vm, goja.Undefined())
 			}
-			return asyncVoidPromise(vm, loop, runtime, func() error {
+			return asyncVoidPromise(vm, s, b, func() error {
 				chunk := responseChunk{data: data, result: make(chan error, 1)}
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
 				case stream.queue <- chunk:
-				}
-				select {
-				case err := <-chunk.result:
-					return err
-				case <-ctx.Done():
-					return ctx.Err()
+					return <-chunk.result
 				}
 			})
 		}
-		_ = obj.Set("write", func(chunk goja.Value) *goja.Promise {
-			data, err := bodyBytesFromValue(vm, chunk)
-			if err != nil {
-				return rejectedPromise(vm, err)
-			}
-			return send(data)
-		})
+		_ = obj.Set("write", send)
 		_ = obj.Set("flush", func() *goja.Promise { return send(nil) })
 		_ = obj.Set("ready", func() *goja.Promise {
-			return asyncVoidPromise(vm, loop, runtime, func() error {
+			if ctx.Err() != nil {
+				return rejectedPromise(vm, script.ErrStopped)
+			}
+			return asyncVoidPromise(vm, s, nil, func() error {
 				select {
 				case <-stream.ready:
 					return nil
 				case <-ctx.Done():
-					return errors.New("stream is closed")
+					return script.ErrStopped
 				}
 			})
 		})
@@ -103,9 +112,20 @@ func installResponseStream(vm *goja.Runtime, loop *eventloop.EventLoop, runtime 
 
 		result := vm.NewObject()
 		_ = result.Set("stream", obj)
-		_ = result.Set("response", newResponseObject(vm, loop, runtime, response))
+		_ = result.Set("response", s.newResponseObject(vm, response))
 		return result
 	})
+}
+
+func (s *responseStreamState) discard() error {
+	s.cancel()
+	s.mu.Lock()
+	for _, chunk := range s.pending {
+		chunk.budget.Release()
+	}
+	s.pending = nil
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *responseStreamState) serve(writer http.ResponseWriter) error {
@@ -114,8 +134,10 @@ func (s *responseStreamState) serve(writer http.ResponseWriter) error {
 	write := func(data []byte) error {
 		_ = ctl.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		if len(data) > 0 {
-			if _, err := writer.Write(data); err != nil {
+			if n, err := writer.Write(data); err != nil {
 				return err
+			} else if n != len(data) {
+				return io.ErrShortWrite
 			}
 		}
 		return ctl.Flush()
@@ -124,8 +146,13 @@ func (s *responseStreamState) serve(writer http.ResponseWriter) error {
 		return err
 	}
 	close(s.ready)
-	for _, data := range s.pending {
-		if err := write(data); err != nil {
+	for len(s.pending) > 0 {
+		chunk := s.pending[0]
+		s.pending[0] = responseChunk{}
+		s.pending = s.pending[1:]
+		err := write(chunk.data)
+		chunk.budget.Release()
+		if err != nil {
 			return err
 		}
 	}

@@ -3,21 +3,21 @@ package goja
 import (
 	"context"
 	"errors"
+	"fmt"
+	"reflect"
 
 	"github.com/dop251/goja"
-	"github.com/dop251/goja_nodejs/eventloop"
+	"gopkg.d7z.net/gitea-pages/internal/script"
 )
 
 const internalAbortSignalKey = "__page_internal_abort_signal__"
 
-var errInvalidAbortSignal = errors.New("invalid abort signal")
+func invalidArgument(message string) error { return fmt.Errorf("%w: %s", script.ErrInvalid, message) }
 
 type abortSignalState struct {
 	ctx   context.Context
 	abort context.CancelFunc
 }
-
-func (s *abortSignalState) Aborted() bool { return s.ctx.Err() != nil }
 
 func isNilish(value goja.Value) bool {
 	return value == nil || goja.IsUndefined(value) || goja.IsNull(value)
@@ -27,11 +27,18 @@ func valueObject(vm *goja.Runtime, value goja.Value) (*goja.Object, bool) {
 	if isNilish(value) {
 		return nil, false
 	}
-	obj := value.ToObject(vm)
-	if obj == nil {
-		return nil, false
+	return value.ToObject(vm), true
+}
+
+func optionsObject(value goja.Value) (*goja.Object, error) {
+	if isNilish(value) {
+		return nil, nil
 	}
-	return obj, true
+	obj, ok := value.(*goja.Object)
+	if !ok {
+		return nil, invalidArgument("expected an options object")
+	}
+	return obj, nil
 }
 
 func objectValue(obj *goja.Object, key string) (goja.Value, bool) {
@@ -83,122 +90,104 @@ func objectBool(obj *goja.Object, key string) (bool, bool) {
 	return value.ToBoolean(), true
 }
 
-func resolveHandler(vm *goja.Runtime, handler goja.Value) (goja.Callable, goja.Value, error) {
-	if isNilish(handler) {
-		return nil, nil, errInvalidHandler
-	}
-	if fn, ok := goja.AssertFunction(handler); ok {
-		return fn, goja.Undefined(), nil
-	}
-	obj, ok := valueObject(vm, handler)
+func requireCallback(vm *goja.Runtime, name string, value goja.Value) goja.Callable {
+	fn, ok := goja.AssertFunction(value)
 	if !ok {
-		return nil, nil, errInvalidHandler
+		panic(argumentError(vm, "%s requires a function", name))
 	}
-	fetchValue, ok := objectValue(obj, "fetch")
-	if !ok {
-		return nil, nil, errInvalidHandler
-	}
-	fetchFn, ok := goja.AssertFunction(fetchValue)
-	if !ok {
-		return nil, nil, errInvalidHandler
-	}
-	return fetchFn, obj, nil
+	return fn
 }
 
-func rejectedPromise(vm *goja.Runtime, err error) *goja.Promise {
-	promise, _, reject := vm.NewPromise()
-	_ = reject(vm.ToValue(err))
-	return promise
+var promiseType = reflect.TypeFor[*goja.Promise]()
+
+func isPromise(value goja.Value) bool {
+	return !isNilish(value) && value.ExportType() == promiseType
 }
 
-func resolvedPromise(vm *goja.Runtime, value goja.Value) *goja.Promise {
-	promise, resolve, _ := vm.NewPromise()
-	_ = resolve(value)
-	return promise
-}
-
-func syncVoidPromise(vm *goja.Runtime, work func() error) *goja.Promise {
-	if err := work(); err != nil {
-		return rejectedPromise(vm, err)
+func settlePromise(vm *goja.Runtime, value goja.Value, resolve func(goja.Value), reject func(error)) {
+	var then goja.Callable
+	if ex := vm.Try(func() { then, _ = goja.AssertFunction(value.ToObject(vm).Get("then")) }); ex != nil {
+		reject(scriptError(vm, ex))
+		return
 	}
-	return resolvedPromise(vm, goja.Undefined())
+	if then == nil {
+		reject(errors.New("invalid promise"))
+		return
+	}
+	_, err := then(value, vm.ToValue(resolve), vm.ToValue(func(reason goja.Value) {
+		reject(rejectionError(vm, reason))
+	}))
+	if err != nil {
+		reject(scriptError(vm, err))
+	}
+}
+
+// Read exception values on the VM thread. Even formatting an arbitrary thrown
+// object can execute script code and throw another exception.
+func scriptError(vm *goja.Runtime, err error) error {
+	ex, ok := err.(*goja.Exception)
+	if !ok {
+		return err
+	}
+	if vm.Try(func() {
+		err = ex.Unwrap()
+		if err == nil {
+			err = errors.New(ex.Error())
+		}
+	}) != nil {
+		return errors.New("could not format script exception")
+	}
+	return err
+}
+
+func rejectionError(vm *goja.Runtime, reason goja.Value) error {
+	var err error
+	if ex := vm.Try(func() {
+		if obj, ok := reason.(*goja.Object); ok && obj.ClassName() == "Error" {
+			if cause, ok := objectValue(obj, "value"); ok && cause.ExportType() != nil && cause.ExportType().Implements(reflect.TypeFor[error]()) {
+				err = cause.Export().(error)
+				return
+			}
+		}
+		err = errors.New(reason.String())
+	}); ex != nil {
+		return errors.New("could not format script exception")
+	}
+	return err
+}
+
+func argumentError(vm *goja.Runtime, args ...any) *goja.Object {
+	obj := vm.NewTypeError(args...)
+	_ = obj.Set("code", script.Code(script.ErrInvalid))
+	return obj
+}
+
+func hostError(vm *goja.Runtime, err error) *goja.Object {
+	code := script.Code(err)
+	if code == "INVALID_ARGUMENT" {
+		return argumentError(vm, "%s", err)
+	}
+	obj := vm.NewGoError(err)
+	_ = obj.Set("code", code)
+	return obj
 }
 
 func defineClosedAccessor(obj *goja.Object, vm *goja.Runtime, closed func() bool) {
 	_ = obj.DefineAccessorProperty("closed", vm.ToValue(closed), goja.Undefined(), goja.FLAG_FALSE, goja.FLAG_TRUE)
 }
 
-func asyncValuePromise[T any](
-	vm *goja.Runtime,
-	loop *eventloop.EventLoop,
-	runtime *runtimeState,
-	work func() (T, error),
-	toValue func(*goja.Runtime, T) (goja.Value, error),
-) *goja.Promise {
-	promise, resolve, reject := vm.NewPromise()
-	var scope *requestScope
-	if runtime != nil {
-		scope = runtime.current
-		if scope != nil && scope.Err() != nil {
-			_ = reject(vm.ToValue(scope.Err()))
-			return promise
+func (s *instance) installTextCodecs(vm *goja.Runtime) error {
+	reserve := func(n int) *script.Buffer {
+		b := s.host.Resources.Buffer()
+		if err := b.Grow(int64(n)); err != nil {
+			panic(hostError(vm, err))
 		}
-		if !runtime.startTask() {
-			_ = reject(vm.ToValue(errRuntimeClosing))
-			return promise
-		}
+		return b
 	}
-	go func() {
-		if runtime != nil {
-			defer runtime.finishTask()
-		}
-		result, err := work()
-		settle := func(loopVM *goja.Runtime) {
-			if scope != nil && scope.Err() != nil {
-				_ = reject(loopVM.ToValue(scope.Err()))
-				return
-			}
-			if err != nil {
-				_ = reject(loopVM.ToValue(err))
-				return
-			}
-			value, convertErr := toValue(loopVM, result)
-			if convertErr != nil {
-				_ = reject(loopVM.ToValue(convertErr))
-				return
-			}
-			_ = resolve(value)
-		}
-		if loop == nil {
-			settle(vm)
-			return
-		}
-		if runtime != nil {
-			runtime.runOnLoop(loop, settle)
-			return
-		}
-		loop.RunOnLoop(settle)
-	}()
-	return promise
-}
-
-func asyncVoidPromise(
-	vm *goja.Runtime,
-	loop *eventloop.EventLoop,
-	runtime *runtimeState,
-	work func() error,
-) *goja.Promise {
-	return asyncValuePromise(vm, loop, runtime, func() (struct{}, error) {
-		return struct{}{}, work()
-	}, func(*goja.Runtime, struct{}) (goja.Value, error) {
-		return goja.Undefined(), nil
-	})
-}
-
-func installTextCodecs(vm *goja.Runtime) error {
 	encoder := func(call goja.ConstructorCall) *goja.Object {
 		obj := vm.NewObject()
 		_ = obj.Set("encode", func(input string) goja.Value {
+			defer reserve(len(input)).Release()
 			return uint8ArrayValue(vm, []byte(input))
 		})
 		return obj
@@ -207,12 +196,14 @@ func installTextCodecs(vm *goja.Runtime) error {
 		obj := vm.NewObject()
 		_ = obj.Set("decode", func(input goja.Value) string {
 			if bytes, ok := arrayBufferViewBytes(vm, input); ok {
+				defer reserve(len(bytes)).Release()
 				return string(bytes)
 			}
 			if isNilish(input) {
 				return ""
 			}
 			if buffer, ok := input.Export().(goja.ArrayBuffer); ok {
+				defer reserve(len(buffer.Bytes())).Release()
 				return string(buffer.Bytes())
 			}
 			return input.String()
@@ -251,7 +242,7 @@ func newAbortSignal(vm *goja.Runtime) (*goja.Object, *abortSignalState) {
 	_ = obj.Set(internalAbortSignalKey, state)
 	_ = obj.DefineAccessorProperty("aborted",
 		vm.ToValue(func() bool {
-			return state.Aborted()
+			return state.ctx.Err() != nil
 		}),
 		vm.ToValue(func(value goja.Value) {
 			if value != nil && value.ToBoolean() {
@@ -277,22 +268,18 @@ func arrayBufferViewBytes(vm *goja.Runtime, value goja.Value) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	offsetValue, ok := objectValue(obj, "byteOffset")
+	offset, ok := objectInt64(obj, "byteOffset")
 	if !ok {
 		return nil, false
 	}
-	lengthValue, ok := objectValue(obj, "byteLength")
+	length, ok := objectInt64(obj, "byteLength")
 	if !ok {
-		return nil, false
-	}
-	offset := int(offsetValue.ToInteger())
-	length := int(lengthValue.ToInteger())
-	if offset < 0 || length < 0 {
 		return nil, false
 	}
 	bytes := buffer.Bytes()
-	if offset > len(bytes) || length > len(bytes)-offset {
+	size := int64(len(bytes))
+	if offset < 0 || length < 0 || offset > size || length > size-offset {
 		return nil, false
 	}
-	return append([]byte(nil), bytes[offset:offset+length]...), true
+	return bytes[offset : offset+length], true
 }

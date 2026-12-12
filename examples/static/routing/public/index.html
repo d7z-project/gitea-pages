@@ -1,17 +1,38 @@
 <!doctype html>
 <html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Static routes</title>
-<style>
-    :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
-    body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; overflow-wrap: anywhere; }
-    li { margin-block: .75rem; }
-</style>
-<h1>Static routes</h1>
-<ul>
-    <li><a href="./app?from=home">Open the app</a></li>
-    <li><a href="./app/settings">Try the SPA fallback</a></li>
-    <li><a href="./missing">View the 404 page</a></li>
-</ul>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Static routes</title>
+    <style>
+        :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+        body { max-width: 40rem; margin: clamp(2rem, 8vh, 5rem) auto; padding: 0 1rem; }
+        h1 { margin: 0 0 1.5rem; font-size: clamp(1.6rem, 5vw, 2rem); }
+        a {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: baseline;
+            gap: .25rem 1rem;
+            padding: 1rem 0;
+            border-top: 1px solid color-mix(in srgb, CanvasText 20%, Canvas);
+            text-decoration: none;
+        }
+        a span { text-decoration: underline; text-underline-offset: .2em; }
+        a:hover span { text-decoration-thickness: 2px; }
+        code { color: CanvasText; font-size: .9rem; overflow-wrap: anywhere; }
+        @media (max-width: 34rem) { a { flex-direction: column; } }
+    </style>
+</head>
+<body>
+<main>
+    <h1>Static routes</h1>
+    <nav aria-label="Routing examples">
+        <a href="./app?from=home"><span>Open the app</span><code>app?from=home</code></a>
+        <a href="./app/settings"><span>Try the SPA fallback</span><code>app/settings</code></a>
+        <a href="./downloads/readme.txt"><span>Check the cache policy</span><code>downloads/readme.txt</code></a>
+        <a href="./missing"><span>View the 404 page</span><code>missing</code></a>
+    </nav>
+</main>
+</body>
 </html>

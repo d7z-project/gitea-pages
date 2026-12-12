@@ -1,6 +1,8 @@
 package integration_test
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -45,4 +47,10 @@ func previewRepository(t *testing.T, repo, dir string) *app.App {
 		t.Fatal(err)
 	}
 	return pages
+}
+
+func serveRequest(handler http.Handler, method, target string) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(method, target, nil))
+	return w
 }

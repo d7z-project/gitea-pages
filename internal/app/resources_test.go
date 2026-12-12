@@ -332,3 +332,45 @@ func (r *delayedStaticRead) Read(p []byte) (int, error) {
 	}
 	return r.Reader.Read(p)
 }
+
+func TestStaticMountValidatorsAndPolicies(t *testing.T) {
+	dir := filepath.Join("..", "..", "examples", "static", "routing")
+	sha, archive := packFixture(t, dir)
+	remote := &fakeGitea{sites: map[int64]giteasync.Site{1: desired(1, 1, sha)}, blobs: map[string][]byte{sha: archive}, upper: 1}
+	a, _ := remoteApp(t, remote)
+	syncAndPublish(t, a)
+	request := func(path, tag string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, testRepoURL+path, nil)
+		r.Header.Set("Accept", "text/html")
+		if tag != "" {
+			r.Header.Set("If-None-Match", tag)
+		}
+		a.ServeHTTP(w, r)
+		return w
+	}
+	index := request("/", "")
+	rootTag := index.Header().Get("ETag")
+	appIndex := request("/app/", rootTag)
+	appTag := appIndex.Header().Get("ETag")
+	if rootTag == "" || appTag == "" || rootTag == appTag || appIndex.Code != 200 || index.Body.String() == appIndex.Body.String() {
+		t.Fatalf("index collision: root %v, app %d %v", index.Header(), appIndex.Code, appIndex.Header())
+	}
+	for _, tc := range []struct {
+		path, tag, policy string
+		code              int
+	}{
+		{"/", rootTag, "public, no-cache", 304},
+		{"/app/", "", "public, no-cache", 200},
+		{"/app/settings", appTag, "public, no-cache", 304},
+		{"/app/main.js", "", "public, max-age=300, must-revalidate", 200},
+		{"/downloads/readme.txt", "", "public, max-age=60", 200},
+		{"/missing", "", "no-store", 404},
+	} {
+		w := request(tc.path, tc.tag)
+		if w.Code != tc.code || w.Header().Get("Cache-Control") != tc.policy || tc.tag != "" && w.Header().Get("ETag") != tc.tag || !strings.Contains(strings.Join(w.Header().Values("Vary"), ","), "Origin") {
+			t.Errorf("%s: %d %v", tc.path, w.Code, w.Header())
+		}
+	}
+}

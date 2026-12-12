@@ -2,10 +2,7 @@ const app = http.router();
 const workspaceName = "workspace";
 const root = storage.child(workspaceName);
 
-async function ensureWorkspace() {
-    await storage.mkdir(workspaceName, { recursive: true });
-}
-
+/** @param {string | null} raw */
 function cleanPath(raw, allowRoot = true) {
     const value = String(raw || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
     if (!value) {
@@ -20,39 +17,28 @@ function cleanPath(raw, allowRoot = true) {
             throw new Error("invalid path");
         }
     }
-    return parts.join("/");
+    return value;
 }
 
+/** @param {string} target */
 function splitParent(target) {
-    const normalized = cleanPath(target, false);
-    const index = normalized.lastIndexOf("/");
-    if (index < 0) {
-        return { parent: "", name: normalized };
-    }
+    const index = target.lastIndexOf("/");
     return {
-        parent: normalized.slice(0, index),
-        name: normalized.slice(index + 1),
+        parent: index < 0 ? "" : target.slice(0, index),
+        name: target.slice(index + 1),
     };
 }
 
-async function listDirectory(target) {
-    await ensureWorkspace();
-    const current = cleanPath(target, true);
-    const currentDir = current ? root.child(current) : root;
-    const entries = await currentDir.readdir(".", { withFileTypes: true });
-    const items = [];
-
-    for (const entry of entries) {
-        const fullPath = current ? `${current}/${entry.name}` : entry.name;
-        const stat = await root.stat(fullPath);
-        items.push({
-            name: entry.name,
-            path: fullPath,
-            type: entry.isDirectory() ? "dir" : "file",
-            size: stat.size,
-            modTime: stat.modTime,
-        });
-    }
+/** @param {string} current */
+async function listDirectory(current) {
+    const entries = await root.readdir(current, { withFileTypes: true });
+    const items = entries.map(entry => ({
+        name: entry.name,
+        path: entry.path,
+        type: entry.isDirectory() ? "dir" : "file",
+        size: entry.size,
+        modTime: entry.modTime,
+    }));
 
     items.sort((a, b) => {
         if (a.type !== b.type) {
@@ -63,24 +49,24 @@ async function listDirectory(target) {
 
     return {
         path: current,
-        parent: current.includes("/") ? current.slice(0, current.lastIndexOf("/")) : "",
+        parent: splitParent(current).parent,
         items,
     };
 }
 
 app.get("/config", function() {
     return http.json({
-        maxRequestBodyBytes: page.limits.maxRequestBodyBytes,
+        maxUploadBytes: Math.min(page.limits.maxRequestBodyBytes, page.limits.maxBufferBytes),
     });
 });
 
-app.get("/list", async function(request) {
-    const target = new URL(request.url).searchParams.get("path") || "";
-    return http.json(await listDirectory(target));
+app.get("/list", async (_, { query }) => {
+    const current = cleanPath(query.get("path"));
+    if (!current) await storage.mkdir(workspaceName, { recursive: true });
+    return http.json(await listDirectory(current));
 });
 
 app.post("/directories", async function(request) {
-    await ensureWorkspace();
     const body = await request.json();
     const base = cleanPath(body?.path, true);
     const name = cleanPath(body?.name, false);
@@ -89,19 +75,16 @@ app.post("/directories", async function(request) {
     return http.json(await listDirectory(base), { status: 201 });
 });
 
-app.delete("/directories", async function(request) {
-    const target = new URL(request.url).searchParams.get("path") || "";
-    const current = cleanPath(target, false);
+app.delete("/directories", async (_, { query }) => {
+    const current = cleanPath(query.get("path"), false);
     const { parent } = splitParent(current);
     await root.rm(current, { recursive: true, force: true });
     return http.json(await listDirectory(parent));
 });
 
-app.post("/upload", async function(request) {
-    await ensureWorkspace();
-    const url = new URL(request.url);
-    const base = cleanPath(url.searchParams.get("path"), true);
-    const rawName = url.searchParams.get("name") || request.headers.get("x-file-name");
+app.post("/upload", async (request, { query }) => {
+    const base = cleanPath(query.get("path"));
+    const rawName = query.get("name") || request.headers.get("x-file-name");
     const name = cleanPath(rawName, false);
     const fullPath = base ? `${base}/${name}` : name;
     const body = await request.bytes();
@@ -109,8 +92,8 @@ app.post("/upload", async function(request) {
     return http.json(await listDirectory(base), { status: 201 });
 });
 
-app.get("/download", async function(request) {
-    const target = cleanPath(new URL(request.url).searchParams.get("path"), false);
+app.get("/download", async (_, { query }) => {
+    const target = cleanPath(query.get("path"), false);
     const { name } = splitParent(target);
     const body = await root.readFile(target);
     const encodedName = encodeURIComponent(name).replace(/['()*]/g, char => "%" + char.charCodeAt(0).toString(16).toUpperCase());
@@ -122,8 +105,8 @@ app.get("/download", async function(request) {
     });
 });
 
-app.delete("/file", async function(request) {
-    const target = cleanPath(new URL(request.url).searchParams.get("path"), false);
+app.delete("/file", async (_, { query }) => {
+    const target = cleanPath(query.get("path"), false);
     const { parent } = splitParent(target);
     await root.unlink(target);
     return http.json(await listDirectory(parent));

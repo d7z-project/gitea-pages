@@ -1,8 +1,6 @@
 package httpserver
 
 import (
-	"bufio"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -16,57 +14,57 @@ func ApplySecurity(w http.ResponseWriter, r *http.Request, policy PageSecurity) 
 		return nil, false
 	}
 	if security.IsPreflight {
-		handleSecurityPreflight(w, r, security)
+		if !headerListContains(security.AllowMethods, r.Header.Get("Access-Control-Request-Method")) {
+			Error(w, r, "cors preflight rejected", http.StatusForbidden)
+			return nil, false
+		}
+		for raw := range strings.SplitSeq(r.Header.Get("Access-Control-Request-Headers"), ",") {
+			field := strings.TrimSpace(raw)
+			if field != "" && !headerListContains(security.AllowHeaders, field) {
+				Error(w, r, "cors preflight rejected", http.StatusForbidden)
+				return nil, false
+			}
+		}
+	}
+	return security.apply(w, r)
+}
+
+// ApplyPreviewSecurity supplies the browser policy for the local development server.
+func ApplyPreviewSecurity(w http.ResponseWriter, r *http.Request) (http.ResponseWriter, bool) {
+	security := securityResult{AllowRequestCookies: true, AllowResponseCookies: true}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" && !sameOriginRequest(origin, RequestInfoFromRequest(r)) {
+		if isWebSocketUpgrade(r) {
+			Error(w, r, "websocket origin is not allowed", http.StatusForbidden)
+			return nil, false
+		}
+		security.AllowRequestCookies = false
+		security.AllowedOrigin = "*"
+		if method := r.Header.Get("Access-Control-Request-Method"); r.Method == http.MethodOptions && method != "" {
+			security.IsPreflight = true
+			security.AllowMethods = method
+			security.AllowHeaders = r.Header.Get("Access-Control-Request-Headers")
+		}
+	}
+	return security.apply(w, r)
+}
+
+func (security securityResult) apply(w http.ResponseWriter, r *http.Request) (http.ResponseWriter, bool) {
+	if security.IsPreflight {
+		AddVaryHeader(w.Header(), "Access-Control-Request-Method")
+		AddVaryHeader(w.Header(), "Access-Control-Request-Headers")
+		writeSecurityHeaders(w.Header(), security)
+		w.WriteHeader(http.StatusNoContent)
 		return nil, false
 	}
 	if !security.AllowRequestCookies {
 		r.Header.Del("Cookie")
 	}
-	wrapped := &securityResponseWriter{ResponseWriter: w, security: security}
-	writeSecurityHeaders(wrapped.Header(), security)
-	return wrapped, true
-}
-
-// ApplyPreviewSecurity supplies the browser policy for the local development server.
-func ApplyPreviewSecurity(w http.ResponseWriter, r *http.Request) (http.ResponseWriter, bool) {
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin == "" || sameOriginRequest(origin, RequestInfoFromRequest(r)) {
-		return w, true
-	}
 	if isWebSocketUpgrade(r) {
-		Error(w, r, "websocket origin is not allowed", http.StatusForbidden)
-		return nil, false
-	}
-	r.Header.Del("Cookie")
-	security := securityResult{AllowedOrigin: "*", AllowResponseCookies: true}
-	if method := r.Header.Get("Access-Control-Request-Method"); r.Method == http.MethodOptions && method != "" {
-		security.AllowMethods = method
-		security.AllowHeaders = r.Header.Get("Access-Control-Request-Headers")
-		addVaryHeader(w.Header(), "Access-Control-Request-Method")
-		addVaryHeader(w.Header(), "Access-Control-Request-Headers")
+		// The upgrader copies headers before hijacking the connection.
 		writeSecurityHeaders(w.Header(), security)
-		w.WriteHeader(http.StatusNoContent)
-		return nil, false
 	}
 	return &securityResponseWriter{ResponseWriter: w, security: security}, true
-}
-
-func handleSecurityPreflight(w http.ResponseWriter, r *http.Request, security securityResult) {
-	if !headerListContains(security.AllowMethods, r.Header.Get("Access-Control-Request-Method")) {
-		Error(w, r, "cors preflight rejected", http.StatusForbidden)
-		return
-	}
-	for raw := range strings.SplitSeq(r.Header.Get("Access-Control-Request-Headers"), ",") {
-		field := strings.TrimSpace(raw)
-		if field != "" && !headerListContains(security.AllowHeaders, field) {
-			Error(w, r, "cors preflight rejected", http.StatusForbidden)
-			return
-		}
-	}
-	addVaryHeader(w.Header(), "Access-Control-Request-Method")
-	addVaryHeader(w.Header(), "Access-Control-Request-Headers")
-	writeSecurityHeaders(w.Header(), security)
-	w.WriteHeader(http.StatusNoContent)
 }
 
 func isWebSocketUpgrade(req *http.Request) bool {
@@ -74,10 +72,8 @@ func isWebSocketUpgrade(req *http.Request) bool {
 		return false
 	}
 	for _, value := range req.Header.Values("Connection") {
-		for part := range strings.SplitSeq(value, ",") {
-			if strings.EqualFold(strings.TrimSpace(part), "Upgrade") {
-				return true
-			}
+		if headerListContains(value, "Upgrade") {
+			return true
 		}
 	}
 	return false
@@ -118,18 +114,10 @@ func (w *securityResponseWriter) FlushError() error {
 	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
-func (w *securityResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	writeSecurityHeaders(w.ResponseWriter.Header(), w.security)
-	return http.NewResponseController(w.ResponseWriter).Hijack()
-}
-
 func writeSecurityHeaders(headers http.Header, security securityResult) {
-	if headers == nil {
-		return
-	}
+	AddVaryHeader(headers, "Origin")
 	if security.AllowedOrigin != "" && headers.Get("Access-Control-Allow-Origin") == "" {
 		headers.Set("Access-Control-Allow-Origin", security.AllowedOrigin)
-		addVaryHeader(headers, "Origin")
 		if security.AllowMethods != "" {
 			headers.Set("Access-Control-Allow-Methods", security.AllowMethods)
 		}
@@ -163,10 +151,11 @@ func headerListContains(list, wanted string) bool {
 	return false
 }
 
-func addVaryHeader(headers http.Header, value string) {
+// AddVaryHeader adds a request field once, preserving existing cache dimensions.
+func AddVaryHeader(headers http.Header, value string) {
 	for _, item := range headers.Values("Vary") {
 		for part := range strings.SplitSeq(item, ",") {
-			if strings.EqualFold(strings.TrimSpace(part), value) {
+			if token := strings.TrimSpace(part); token == "*" || strings.EqualFold(token, value) {
 				return
 			}
 		}

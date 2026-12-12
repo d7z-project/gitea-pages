@@ -12,6 +12,26 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func TestExamplesUnderRepositoryMount(t *testing.T) {
+	pages := previewRepository(t, "demo", "../../examples/js/policies")
+	redirect := serveRequest(pages, http.MethodGet, "/demo/actions/legacy")
+	if redirect.Code != http.StatusFound || redirect.Header().Get("Location") != "/demo/actions/welcome" {
+		t.Errorf("redirect: %d %v", redirect.Code, redirect.Header())
+	}
+
+	fetch := previewRepository(t, "demo", "../../examples/js/fetch")
+	server := httptest.NewServer(fetch)
+	defer server.Close()
+	resp := serveRequest(fetch, http.MethodGet, server.URL+"/demo/inspect")
+	var result struct {
+		Status int
+		Target string
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil || result.Status != http.StatusOK || result.Target != server.URL+"/demo/fixtures/assets/hello.txt" {
+		t.Errorf("fetch: %+v, %v", result, err)
+	}
+}
+
 func TestStorageExampleFirstWrite(t *testing.T) {
 	for _, test := range []struct {
 		path, key, want string
@@ -21,13 +41,41 @@ func TestStorageExampleFirstWrite(t *testing.T) {
 	} {
 		t.Run(test.path, func(t *testing.T) {
 			pages := previewDirectory(t, "../../examples/js/storage")
-			response := httptest.NewRecorder()
-			pages.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "http://localhost"+test.path, nil))
+			response := serveRequest(pages, http.MethodGet, test.path)
 			var body map[string]any
 			if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &body) != nil || body[test.key] != test.want {
 				t.Fatalf("%s: %d %q", test.path, response.Code, response.Body.String())
 			}
 		})
+	}
+}
+
+func TestFileManagerUploadAndListing(t *testing.T) {
+	pages := previewDirectory(t, "../../examples/js/file-manager")
+	const file = "notes/memo.txt"
+	upload := httptest.NewRecorder()
+	pages.ServeHTTP(upload, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/files/upload?path=notes&name=memo.txt", strings.NewReader("hello")))
+	if upload.Code != http.StatusCreated {
+		t.Fatalf("upload: %d %q", upload.Code, upload.Body.String())
+	}
+	list := serveRequest(pages, http.MethodGet, "/files/list?path=notes")
+	var result struct {
+		Items []struct {
+			Name, Path, Type string
+			Size             int
+			ModTime          time.Time
+		}
+	}
+	if err := json.Unmarshal(list.Body.Bytes(), &result); err != nil || len(result.Items) != 1 {
+		t.Fatalf("listing: %v %q", err, list.Body.String())
+	}
+	entry := result.Items[0]
+	if entry.Name != "memo.txt" || entry.Path != file || entry.Type != "file" || entry.Size != 5 || entry.ModTime.IsZero() {
+		t.Fatalf("file metadata: %+v", entry)
+	}
+	download := serveRequest(pages, http.MethodGet, "/files/download?path="+file)
+	if download.Code != http.StatusOK || download.Body.String() != "hello" {
+		t.Fatalf("download: %d %q", download.Code, download.Body.String())
 	}
 }
 

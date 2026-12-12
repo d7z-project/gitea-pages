@@ -3,7 +3,6 @@ services:
   heartbeat:
     runtime: goja
     entry: app/index.js
-    lifecycle: always_on
 routes:
   - path: /
     service: heartbeat

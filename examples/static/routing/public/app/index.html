@@ -1,14 +1,28 @@
 <!doctype html>
 <html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SPA entry</title>
-<style>
-    :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
-    body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; overflow-wrap: anywhere; }
-</style>
-<h1>SPA entry</h1>
-<p id="location"></p>
-<a href="../">Back to static routes</a>
-<script src="./main.js"></script>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>SPA entry</title>
+    <base href="./">
+    <script>
+        // Keep links relative to the app mount on nested fallback URLs.
+        const mount = location.pathname.match(/^\/(?:[^/]+\/)?app\//)
+        if (mount) document.querySelector("base").href = mount[0]
+    </script>
+    <style>
+        :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+        body { max-width: 40rem; margin: clamp(2rem, 8vh, 5rem) auto; padding: 0 1rem; }
+        #location { display: block; margin: .5rem 0 2rem; overflow-wrap: anywhere; }
+    </style>
+</head>
+<body>
+<main>
+    <h1>SPA entry</h1>
+    Current path
+    <code id="location"></code>
+    <a href="../">Back to static routes</a>
+</main>
+<script type="module">import "./main.js"</script>
+</body>
 </html>

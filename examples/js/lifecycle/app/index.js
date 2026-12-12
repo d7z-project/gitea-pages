@@ -6,4 +6,15 @@ page.onActivate(signal => {
     }, 1000)
 })
 
-serve(() => http.json({ heartbeats }))
+serve(request => {
+    const status = page.status()
+    return http.json({
+        heartbeats,
+        service: page.service.name,
+        runtime: page.service.runtime,
+        limits: page.limits,
+        current: status.current,
+        sitePath: request.sitePath,
+        requestId: request.requestId,
+    })
+})

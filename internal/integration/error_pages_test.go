@@ -70,11 +70,13 @@ gitea:
 		{"script 502", http.MethodGet, "http://org.pages.example.net/repo/api/script", "script response", http.StatusBadGateway, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			w := httptest.NewRecorder()
-			pages.ServeHTTP(w, httptest.NewRequest(test.method, test.url, nil))
+			w := serveRequest(pages, test.method, test.url)
 			body := w.Body.String()
 			if w.Code != test.status {
 				t.Fatalf("status %d, want %d", w.Code, test.status)
+			}
+			if w.Result().Header.Get("Cache-Control") != "no-store" {
+				t.Fatalf("cacheable error: %v", w.Result().Header)
 			}
 			if strings.Contains(test.body, "<h1>") {
 				if !strings.Contains(body, test.body) || w.Header().Get("Content-Type") != "text/html; charset=utf-8" {
@@ -106,7 +108,7 @@ gitea:
 		r.Header.Set("Range", "bytes=50-")
 		w := httptest.NewRecorder()
 		pages.ServeHTTP(w, r)
-		if w.Code != http.StatusRequestedRangeNotSatisfiable || w.Body.String() != "<h1>416 Requested Range Not Satisfiable from Pages</h1>" || w.Header().Get("Content-Range") != "bytes */5" {
+		if w.Header().Get("ETag") != "" || w.Header().Get("Cache-Control") != "no-store" || w.Code != http.StatusRequestedRangeNotSatisfiable || w.Body.String() != "<h1>416 Requested Range Not Satisfiable from Pages</h1>" || w.Header().Get("Content-Range") != "bytes */5" {
 			t.Fatalf("range response %d %v %q", w.Code, w.Header(), w.Body.String())
 		}
 	})

@@ -5,10 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
-	"reflect"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,116 +18,126 @@ import (
 	"github.com/dop251/goja_nodejs/eventloop"
 	"github.com/dop251/goja_nodejs/require"
 	"github.com/dop251/goja_nodejs/url"
-	"github.com/spf13/afero"
-	"gopkg.d7z.net/gitea-pages/internal/httpserver"
-	"gopkg.d7z.net/middleware/kv"
-	"gopkg.d7z.net/middleware/storage"
-	"gopkg.d7z.net/middleware/subscribe"
+	"gopkg.d7z.net/gitea-pages/internal/script"
 )
 
-var (
-	errMissingHandler = errors.New("missing handler registration; call serve(handler)")
-	errInvalidHandler = errors.New("handler must be a function or an object with fetch(request)")
-)
-
-type FetchConfig struct {
-	Enabled              bool
-	MaxResponseBodyBytes int64
-	AllowedHosts         []string
-	BlockPrivateNetwork  bool
-}
-
-type Host struct {
-	Owner, Repo, Version string
-	Files, Storage       storage.Storage
-	RepoDB, OrgDB        kv.KV
-	Event, VersionEvent  subscribe.Subscriber
-	MaxBody              int64
-	AtomicFileReplace    bool
-	Fetch                FetchConfig
-	Proxy                func(http.ResponseWriter, *http.Request, string)
-	// OnFailure marks the service unavailable after an execution failure.
-	OnFailure  func()
-	Diagnostic func(context.Context, string, string)
-}
-
-type requestScope struct {
+type executionScope struct {
 	context.Context
-	closers             *closerGroup
+	closers             closerGroup
 	req                 *http.Request
-	writer              *httpserver.WrittenResponseWriter
-	event, versionEvent eventSubscriptions
+	writer              *script.Writer
+	event, versionEvent script.Subscriptions
 	ready               chan handlerResult
 	streams             []*responseStreamState
 	upgraded            bool
 	logs                bytes.Buffer
 	logMu               sync.Mutex
+	pending             int
 	timers              map[*goja.Object]func()
 }
 
-type Service struct {
-	host           Host
+func (r *executionScope) idle() bool {
+	return r.Err() == nil && r.pending == 0 && len(r.timers) == 0
+}
+
+type instance struct {
+	host           script.Host
 	loop           *eventloop.EventLoop
-	runtime        *runtimeState
+	active         atomic.Bool
+	scopes         asyncScopes
 	vm             atomic.Pointer[goja.Runtime]
 	ctx            context.Context
 	cancel         context.CancelFunc
-	background     context.Context
 	stopBackground context.CancelFunc
-	scope          *requestScope
-	active         atomic.Bool
+	activation     *executionScope
 	closeOnce      sync.Once
 	stopped        chan struct{}
-	slots          chan struct{}
-	handler        goja.Callable
-	receiver       goja.Value
-	onActivate     goja.Callable
+	// Accessed only by the event loop.
+	initialized     bool
+	watchBackground bool
+	handler         goja.Callable
+	receiver        goja.Value
+	onActivate      goja.Callable
 }
 
-type asyncScopes struct {
-	runtime *runtimeState
-	resumed *requestScope
+type Engine struct{}
+
+const (
+	maxModuleBytes = 4 << 20
+	maxSourceBytes = 64 << 20
+)
+
+func (Engine) Validate(ctx context.Context, host script.Host, entry string) (script.Plan, error) {
+	s, err := loadEntry(ctx, host, entry)
+	if err != nil {
+		return script.Plan{}, err
+	}
+	s.Close()
+	s.Wait()
+	return script.Plan{ActivateOnPublish: s.onActivate != nil}, nil
 }
 
-func (s *asyncScopes) Grab() any { return s.runtime.current }
-func (s *asyncScopes) Resumed(value any) {
-	s.resumed = s.runtime.current
-	s.runtime.current, _ = value.(*requestScope)
+func (Engine) Start(ctx context.Context, host script.Host, entry string) (script.Instance, error) {
+	s, err := loadEntry(ctx, host, entry)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
 }
-func (s *asyncScopes) Exited() { s.runtime.current = s.resumed; s.resumed = nil }
 
-func Start(ctx context.Context, host Host, filename, source string) (*Service, error) {
+func loadEntry(ctx context.Context, host script.Host, entry string) (*instance, error) {
+	b := host.Resources.SourceBuffer(maxModuleBytes)
+	defer b.Release()
+	source, err := b.ReadFile(host.Files, entry)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", entry, err)
+	}
+	return startInstance(ctx, host, entry, string(source))
+}
+
+func startInstance(ctx context.Context, host script.Host, filename, source string) (*instance, error) {
 	program, err := goja.Compile(filename, source, false)
 	if err != nil {
 		return nil, err
 	}
 	life, cancel := context.WithCancel(context.Background())
-	bg, stop := context.WithCancel(life)
+	bg, stop := context.WithCancel(host.Background)
+	remaining := int64(maxSourceBytes - len(source))
 	registry := require.NewRegistry(require.WithLoader(func(name string) ([]byte, error) {
-		data, err := afero.ReadFile(host.Files, name)
-		if err != nil {
+		b := host.Resources.SourceBuffer(min(maxModuleBytes, remaining))
+		defer b.Release()
+		data, err := b.ReadFile(host.Files, name)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrInvalid) {
 			return nil, require.ModuleFileDoesNotExistError
 		}
+		if err != nil {
+			return nil, err
+		}
+		remaining -= int64(len(data))
 		return data, nil
 	}))
-	s := &Service{host: host, runtime: &runtimeState{limit: make(chan struct{}, 256)}, ctx: life, cancel: cancel, background: bg, stopBackground: stop, slots: make(chan struct{}, 64), stopped: make(chan struct{})}
+	s := &instance{
+		host: host,
+		ctx:  life, cancel: cancel, stopBackground: stop, stopped: make(chan struct{}),
+	}
 	registry.RegisterNativeModule("console", console.RequireWithPrinter(scriptConsole{s: s}))
 	s.loop = eventloop.NewEventLoop(eventloop.EnableConsole(true), eventloop.WithRegistry(registry))
-	s.scope = &requestScope{Context: bg, closers: &closerGroup{}}
-	s.runtime.execute = s.run
+	s.activation = &executionScope{Context: bg}
 	s.loop.Start()
 	done := make(chan error, 1)
 	s.loop.RunOnLoop(func(vm *goja.Runtime) {
 		s.vm.Store(vm)
 		vm.SetMaxCallStackSize(1024)
-		vm.SetAsyncContextTracker(&asyncScopes{runtime: s.runtime})
-		s.run(s.scope, func() {
+		vm.SetAsyncContextTracker(&s.scopes)
+		s.run(s.activation, func() {
 			defer func() {
 				if fault := recover(); fault != nil {
 					done <- fmt.Errorf("script initialization panic: %v", fault)
 				}
 			}()
-			done <- s.initialize(vm, program)
+			err := s.initialize(vm, program)
+			s.initialized = true
+			done <- err
 		})
 	})
 	select {
@@ -144,7 +153,7 @@ func Start(ctx context.Context, host Host, filename, source string) (*Service, e
 	return s, nil
 }
 
-type scriptConsole struct{ s *Service }
+type scriptConsole struct{ s *instance }
 
 func (c scriptConsole) Log(text string)   { c.emit("log", text) }
 func (c scriptConsole) Warn(text string)  { c.emit("warn", text) }
@@ -153,7 +162,7 @@ func (c scriptConsole) emit(level, text string) {
 	if c.s.host.Diagnostic == nil {
 		return
 	}
-	scope := c.s.runtime.current
+	scope := c.s.scopes.current
 	if scope == nil || scope.req == nil {
 		slog.Debug("script console", "repo", c.s.host.Repo, "level", level, "message", text[:min(len(text), 1024)])
 		return
@@ -161,7 +170,7 @@ func (c scriptConsole) emit(level, text string) {
 	scope.capture(level + ": " + text)
 }
 
-func (r *requestScope) capture(text string) {
+func (r *executionScope) capture(text string) {
 	r.logMu.Lock()
 	defer r.logMu.Unlock()
 	left := 4096 - r.logs.Len()
@@ -171,66 +180,76 @@ func (r *requestScope) capture(text string) {
 	}
 }
 
-func (s *Service) initialize(vm *goja.Runtime, program *goja.Program) error {
+func (s *instance) initialize(vm *goja.Runtime, program *goja.Program) error {
 	buffer.Enable(vm)
 	url.Enable(vm)
 	if err := errors.Join(
 		installHeaders(vm),
-		installRequest(vm, s.loop, s.runtime),
-		installResponse(vm, s.loop, s.runtime),
-		installTextCodecs(vm),
+		s.installRequest(vm),
+		s.installResponse(vm),
+		s.installTextCodecs(vm),
 		installAbortPrimitives(vm),
-		installFrameworkHelpers(vm),
-		installResponseStream(vm, s.loop, s.runtime),
-		installWebSocket(vm, s.loop, s.runtime),
-		s.installFetch(vm),
-		installHostGlobals(s, vm),
+		s.installResponseStream(vm),
+		s.installWebSocket(vm),
+		s.installHTTP(vm),
+		s.installTimers(vm),
+		s.installPage(vm),
+		s.installFiles(vm),
+		s.installKV(vm),
+		s.installEvents(vm),
 	); err != nil {
 		return err
 	}
 	if err := vm.Set("serve", func(value goja.Value) error {
-		if s.handler != nil || s.active.Load() {
+		if s.handler != nil || s.initialized {
 			return errors.New("serve may be registered only once")
 		}
-		var err error
-		s.handler, s.receiver, err = resolveHandler(vm, value)
-		return err
-	}); err != nil {
-		return err
-	}
-	if err := s.installTimers(vm); err != nil {
-		return err
-	}
-	if err := vm.Get("http").ToObject(vm).Set("proxy", func(request goja.Value, target string) (goja.Value, error) {
-		scope := s.runtime.current
-		state, ok := hostState[webRequestState](vm, request, internalRequestKey)
-		if !ok || scope == nil || scope.req == nil || state.incoming != scope.req || s.host.Proxy == nil {
-			return nil, errors.New("proxy requires a live incoming request")
+		if handler, ok := goja.AssertFunction(value); ok {
+			s.handler, s.receiver = handler, goja.Undefined()
+			return nil
 		}
-		return newResponseObject(vm, s.loop, s.runtime, &webResponseState{
-			owner: scope, status: http.StatusOK, headers: make(http.Header),
-			upgrade: func() error {
-				s.host.Proxy(scope.writer, scope.req, target)
+		if obj, ok := value.(*goja.Object); ok {
+			if handler, ok := goja.AssertFunction(obj.Get("fetch")); ok {
+				s.handler, s.receiver = handler, obj
 				return nil
-			},
-		}), nil
+			}
+		}
+		panic(argumentError(vm, "handler must be a function or an object with fetch(request)"))
 	}); err != nil {
 		return err
 	}
 	_, err := vm.RunProgram(program)
 	if err == nil && s.handler == nil {
-		err = errMissingHandler
+		err = errors.New("missing handler registration: call serve(handler)")
 	}
-	return err
+	return scriptError(vm, err)
 }
 
-func (s *Service) run(scope *requestScope, fn func()) {
-	previous := s.runtime.current
-	s.runtime.current = scope
-	defer func() { s.runtime.current = previous }()
+func (s *instance) run(scope *executionScope, fn func()) {
+	previous := s.scopes.current
+	s.scopes.current = scope
+	defer func() {
+		s.scopes.current = previous
+		// Check after this turn's Promise reactions have run, including those
+		// queued by a timer or another scope clearing the last timer.
+		if !s.watchBackground || !s.activation.idle() {
+			return
+		}
+		s.watchBackground = false
+		s.loop.RunOnLoop(func(*goja.Runtime) {
+			if !s.activation.idle() {
+				s.watchBackground = true
+				return
+			}
+			s.Drain()
+			if s.host.BackgroundDone != nil {
+				s.host.BackgroundDone()
+			}
+		})
+	}()
 	defer func() {
 		if fault := recover(); fault != nil {
-			slog.Error("script VM failed", "repo", s.host.Repo, "error", fault)
+			script.Warn("script VM failed", "repo", s.host.Repo, "error", fault)
 			if scope != nil && scope.req != nil {
 				scope.reject(errors.New("script VM failed"))
 			}
@@ -239,12 +258,15 @@ func (s *Service) run(scope *requestScope, fn func()) {
 	}()
 	if vm := s.vm.Load(); vm != nil {
 		interrupted := make(chan struct{})
-		timer := time.AfterFunc(2*time.Second, func() { vm.Interrupt("script execution limit"); close(interrupted) })
+		timer := time.AfterFunc(2*time.Second, func() { vm.Interrupt(script.ErrTimeout); close(interrupted) })
 		defer func() {
 			if !timer.Stop() {
 				<-interrupted
 				vm.ClearInterrupt()
 				if s.active.Load() {
+					if scope != nil && scope.req != nil {
+						scope.reject(script.ErrTimeout)
+					}
 					s.fail()
 				}
 			}
@@ -253,202 +275,81 @@ func (s *Service) run(scope *requestScope, fn func()) {
 	fn()
 }
 
-func (s *Service) Activate() {
+func (s *instance) Activate() {
 	if !s.active.CompareAndSwap(false, true) {
 		return
 	}
 	s.loop.RunOnLoop(func(vm *goja.Runtime) {
-		if s.onActivate == nil {
+		if s.activation.Err() != nil {
 			return
 		}
-		s.run(s.scope, func() {
-			signal, signalState := newAbortSignal(vm)
-			context.AfterFunc(s.background, signalState.abort)
-			result, err := s.onActivate(goja.Undefined(), signal)
-			if err != nil {
-				slog.Error("activation failed", "error", err)
-				s.fail()
+		s.watchBackground = true
+		s.run(s.activation, func() {
+			if s.onActivate == nil {
 				return
 			}
-			if isPromise(result) {
-				settlePromise(vm, result, func(goja.Value) {}, func(err error) { slog.Error("activation failed", "error", err); s.fail() })
+			signal, signalState := newAbortSignal(vm)
+			context.AfterFunc(s.activation, signalState.abort)
+			failed := func(err error) {
+				if s.activation.Err() == nil {
+					script.Warn("activation failed", "repo", s.host.Repo, "error", err)
+					s.fail()
+				}
+			}
+			result, err := s.onActivate(goja.Undefined(), signal)
+			if err != nil {
+				failed(scriptError(vm, err))
+			} else if isPromise(result) {
+				settlePromise(vm, result, func(goja.Value) {}, failed)
 			}
 		})
 	})
 }
 
-func (s *Service) fail() {
+func (s *instance) fail() {
 	if s.host.OnFailure != nil {
 		s.host.OnFailure()
 	}
 	s.Close()
 }
 
-func (s *Service) Drain() {
+func (s *instance) Drain() {
 	s.stopBackground()
-	if s.scope != nil {
-		_ = s.scope.closers.Close()
-	}
+	s.activation.closers.closeAll()
 }
 
-func (s *Service) Close() {
+func (s *instance) Close() {
 	s.closeOnce.Do(func() {
 		s.active.Store(false)
 		s.cancel()
 		s.Drain()
-		s.runtime.beginClosing()
+		s.host.Resources.Stop()
 		if vm := s.vm.Load(); vm != nil {
-			vm.Interrupt("service stopped")
+			vm.Interrupt(script.ErrStopped)
 		}
 		go func() {
 			s.loop.Terminate()
-			s.runtime.tasks.Wait()
+			s.host.Resources.Wait()
 			close(s.stopped)
 		}()
 	})
 }
 
 // Wait waits until the VM and its asynchronous host calls have stopped.
-func (s *Service) Wait() { <-s.stopped }
+func (s *instance) Wait() { <-s.stopped }
 
-func (s *Service) ServeHTTP(writer http.ResponseWriter, r *http.Request) {
-	if !s.active.Load() {
-		httpserver.Error(writer, r, "service unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	select {
-	case s.slots <- struct{}{}:
-		defer func() { <-s.slots }()
-	default:
-		writer.Header().Set("Retry-After", "1")
-		httpserver.Error(writer, r, "service busy", http.StatusServiceUnavailable)
-		return
-	}
-	ctx, cancel := context.WithCancel(r.Context())
-	w := &httpserver.WrittenResponseWriter{ResponseWriter: writer}
-	stopService := context.AfterFunc(s.ctx, cancel)
-	defer stopService()
-	scope := &requestScope{Context: ctx, closers: &closerGroup{}, req: r, writer: w, ready: make(chan handlerResult, 1)}
-	defer func() {
-		cancel()
-		_ = scope.closers.Close()
-		if s.host.Diagnostic != nil {
-			scope.logMu.Lock()
-			text := scope.logs.String()
-			scope.logMu.Unlock()
-			s.host.Diagnostic(context.WithoutCancel(r.Context()), r.Header.Get("X-Request-ID"), text)
-		}
-	}()
-	s.loop.RunOnLoop(func(vm *goja.Runtime) {
-		if ctx.Err() == nil {
-			s.run(scope, func() { s.dispatch(vm, scope) })
-		}
-	})
-	timer := time.NewTimer(15 * time.Second)
-	defer timer.Stop()
-	select {
-	case result := <-scope.ready:
-		err := result.err
-		if err == nil {
-			err = writeResponse(w, result.response)
-		}
-		if err == nil || r.Context().Err() != nil {
+func (r *executionScope) invokeCallback(vm *goja.Runtime, name string, fn goja.Callable, this goja.Value, args ...goja.Value) {
+	report := func(err error) {
+		if r.Err() != nil {
 			return
 		}
-		slog.Warn("script request failed", "request", r.Header.Get("X-Request-ID"))
-		if w.IsWritten() {
-			panic(http.ErrAbortHandler)
-		}
-		status := http.StatusInternalServerError
-		var tooLarge *http.MaxBytesError
-		var interrupted *goja.InterruptedError
-		switch {
-		case errors.As(err, &tooLarge), strings.Contains(err.Error(), "http: request body too large"):
-			status = http.StatusRequestEntityTooLarge
-		case errors.As(err, &interrupted):
-			status = http.StatusGatewayTimeout
-		}
-		httpserver.Error(w, r, http.StatusText(status), status)
-	case <-ctx.Done():
-		if r.Context().Err() == nil {
-			httpserver.Error(w, r, "service unavailable", http.StatusServiceUnavailable)
-		}
-	case <-timer.C:
-		httpserver.Error(w, r, "script timeout", http.StatusGatewayTimeout)
+		r.capture(name + ": " + err.Error())
+		script.Warn("script callback failed", "callback", name)
 	}
-}
-
-// dispatch runs on the VM thread. Only the HTTP goroutine writes the result.
-func (s *Service) dispatch(vm *goja.Runtime, scope *requestScope) {
-	request := newIncomingRequestObject(vm, s.loop, s.runtime, scope)
-	result, err := s.handler(s.receiver, request)
+	result, err := fn(this, args...)
 	if err != nil {
-		scope.reject(err)
-		return
-	}
-	complete := func(value goja.Value) {
-		state, ok := hostState[webResponseState](vm, value, internalResponseKey)
-		if !ok {
-			scope.reject(errors.New("handler must return Response"))
-			return
-		}
-		if state.owner != nil && state.owner != scope {
-			scope.reject(errors.New("response belongs to another request"))
-			return
-		}
-		if err := state.body.claim(); err != nil {
-			scope.reject(err)
-			return
-		}
-		for _, stream := range scope.streams {
-			if stream == state.stream {
-				stream.selected = true
-			} else {
-				stream.cancel()
-			}
-		}
-		scope.streams = nil
-		prepared := *state
-		prepared.headers = state.headers.Clone()
-		select {
-		case scope.ready <- handlerResult{response: &prepared}:
-		default:
-		}
-	}
-	if isPromise(result) {
-		settlePromise(vm, result, complete, scope.reject)
-	} else {
-		complete(result)
-	}
-}
-
-type handlerResult struct {
-	response *webResponseState
-	err      error
-}
-
-func (r *requestScope) reject(err error) {
-	r.capture(err.Error())
-	select {
-	case r.ready <- handlerResult{err: err}:
-	default:
-	}
-}
-
-var promiseType = reflect.TypeFor[*goja.Promise]()
-
-func isPromise(value goja.Value) bool {
-	return !isNilish(value) && value.ExportType() == promiseType
-}
-
-func settlePromise(vm *goja.Runtime, value goja.Value, resolve func(goja.Value), reject func(error)) {
-	then, ok := goja.AssertFunction(value.ToObject(vm).Get("then"))
-	if !ok {
-		reject(errors.New("invalid promise"))
-		return
-	}
-	_, err := then(value, vm.ToValue(resolve), vm.ToValue(func(reason goja.Value) { reject(errors.New(reason.String())) }))
-	if err != nil {
-		reject(err)
+		report(scriptError(vm, err))
+	} else if isPromise(result) {
+		settlePromise(vm, result, func(goja.Value) {}, report)
 	}
 }

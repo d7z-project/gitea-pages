@@ -1,8 +1,3 @@
-package goja
-
-import "github.com/dop251/goja"
-
-const frameworkBootstrap = `
 (() => {
   function responseWithType(body, init, contentType) {
     const response = new Response(body, init);
@@ -18,26 +13,18 @@ const frameworkBootstrap = `
     return responseWithType(body, init, "text/html; charset=utf-8");
   }
 
-  function json(data, init) {
-    return Response.json(data, init);
-  }
-
   async function read(request, kind) {
     const mode = kind || request.headers.get("content-type") || "text/plain";
     if (mode.includes("application/json") || mode === "json") {
-      return await request.json();
+      return request.json();
     }
     if (mode.includes("application/x-www-form-urlencoded") || mode === "form") {
       return Object.fromEntries(new URLSearchParams(await request.text()).entries());
     }
     if (mode === "bytes" || mode.includes("application/octet-stream")) {
-      return await request.arrayBuffer();
+      return request.arrayBuffer();
     }
-    return await request.text();
-  }
-
-  function redirect(location, status) {
-    return Response.redirect(location, status);
+    return request.text();
   }
 
   function error(status, message) {
@@ -61,7 +48,7 @@ const frameworkBootstrap = `
   }
 
   function parseCookieHeader(value) {
-    const result = {};
+    const result = Object.create(null);
     for (const item of (value || "").split(";")) {
       const part = item.trim();
       if (!part) continue;
@@ -144,7 +131,6 @@ const frameworkBootstrap = `
     const raw = stream({
       headers: {
         "content-type": "text/event-stream; charset=utf-8",
-        "cache-control": "no-cache",
         "connection": "keep-alive",
         "x-accel-buffering": "no",
       },
@@ -229,7 +215,7 @@ const frameworkBootstrap = `
           allowed.push(route.method);
           continue;
         }
-        const params = {};
+        const params = Object.create(null);
         for (let i = 0; i < route.matcher.keys.length; i++) {
           params[route.matcher.keys[i]] = match[i + 1];
         }
@@ -249,9 +235,9 @@ const frameworkBootstrap = `
   globalThis.http = {
     text,
     html,
-    json,
+    json: Response.json,
     read,
-    redirect,
+    redirect: Response.redirect,
     error,
     noContent,
     notFound,
@@ -267,9 +253,3 @@ const frameworkBootstrap = `
     },
   };
 })();
-`
-
-func installFrameworkHelpers(vm *goja.Runtime) error {
-	_, err := vm.RunString(frameworkBootstrap)
-	return err
-}

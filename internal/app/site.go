@@ -10,21 +10,22 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/net/http/httpguts"
 	"gopkg.d7z.net/gitea-pages/internal/httpserver"
 	"gopkg.d7z.net/middleware/storage"
 )
 
 type serviceConfig struct {
-	Runtime   string `yaml:"runtime"`
-	Entry     string `yaml:"entry"`
-	Lifecycle string `yaml:"lifecycle"`
+	Runtime string `yaml:"runtime"`
+	Entry   string `yaml:"entry"`
 }
 
 type staticConfig struct {
-	Root     string `yaml:"root"`
-	Index    string `yaml:"index"`
-	NotFound string `yaml:"not_found"`
-	SPA      string `yaml:"spa_fallback"`
+	CacheControl string `yaml:"cache_control"`
+	Root         string `yaml:"root"`
+	Index        string `yaml:"index"`
+	NotFound     string `yaml:"not_found"`
+	SPA          string `yaml:"spa_fallback"`
 }
 
 type route struct {
@@ -60,15 +61,12 @@ func readPlan(files storage.Storage) (sitePlan, error) {
 		return plan, errors.New(".pages.yaml: expected version 1 and valid route/service counts")
 	}
 	for name, service := range plan.Services {
-		if !identity(name) || service.Runtime != "goja" || !safeRelative(service.Entry) {
-			return plan, fmt.Errorf("services.%s: expected goja and a relative entry", name)
-		}
-		if service.Lifecycle != "" && service.Lifecycle != "on_demand" && service.Lifecycle != "always_on" {
-			return plan, fmt.Errorf("services.%s.lifecycle: expected on_demand or always_on", name)
+		if !identity(name) || !identity(service.Runtime) || !safeRelative(service.Entry) {
+			return plan, fmt.Errorf("services.%s: expected a runtime and a relative entry", name)
 		}
 		info, err := files.Stat(service.Entry)
-		if err != nil || !info.Mode().IsRegular() || info.Size() > 4<<20 {
-			return plan, fmt.Errorf("services.%s.entry: unavailable or too large", name)
+		if err != nil || !info.Mode().IsRegular() {
+			return plan, fmt.Errorf("services.%s.entry: entry must be a regular file", name)
 		}
 	}
 	used, prefixes := map[string]bool{}, map[string]bool{}
@@ -97,6 +95,10 @@ func readPlan(files storage.Storage) (sitePlan, error) {
 }
 
 func (cfg *staticConfig) validate(files storage.Storage, services map[string]serviceConfig) error {
+	if !httpguts.ValidHeaderFieldValue(cfg.CacheControl) {
+		return errors.New("invalid static.cache_control")
+	}
+	cfg.CacheControl = strings.TrimSpace(cfg.CacheControl)
 	if cfg.Root == "" {
 		cfg.Root = "."
 	}

@@ -9,55 +9,52 @@ import (
 	"time"
 
 	"github.com/dop251/goja"
-	"github.com/dop251/goja_nodejs/eventloop"
 	"github.com/gorilla/websocket"
 	"gopkg.d7z.net/gitea-pages/internal/httpserver"
+	"gopkg.d7z.net/gitea-pages/internal/script"
 )
 
-var errSocketUnavailable = errors.New("websocket is unavailable: response already committed")
+const maxWebSocketMessageBytes = 1 << 20
 
 type webSocketState struct {
-	loop      *eventloop.EventLoop
-	runtime   *runtimeState
-	ctx       *requestScope
-	conn      *websocket.Conn
-	connMu    sync.RWMutex
+	service   *instance
+	scope     *executionScope
+	conn      atomic.Pointer[websocket.Conn]
 	writeMu   sync.Mutex
 	done      chan struct{}
 	doneOnce  sync.Once
-	activated atomic.Bool
 	listeners map[string][]goja.Callable
 	handlers  map[string]goja.Callable
 }
 
-func installWebSocket(vm *goja.Runtime, loop *eventloop.EventLoop, runtime *runtimeState) error {
+func (s *instance) installWebSocket(vm *goja.Runtime) error {
 	return vm.Set("upgradeWebSocket", func(args ...goja.Value) (*goja.Object, error) {
-		scope := runtime.current
-		if scope == nil || scope.req == nil || scope.Err() != nil || scope.upgraded {
-			return nil, errors.New("upgrade requires a live incoming request")
+		scope := s.scopes.current
+		if scope == nil || scope.req == nil || scope.Err() != nil || scope.upgraded || scope.writer.IsWritten() {
+			panic(argumentError(vm, "upgrade requires a live incoming request"))
 		}
 		if len(args) > 0 && !isNilish(args[0]) {
 			state, ok := hostState[webRequestState](vm, args[0], internalRequestKey)
 			if !ok || state.incoming != scope.req {
-				return nil, errors.New("request does not belong to this upgrade")
+				panic(argumentError(vm, "request does not belong to this upgrade"))
 			}
 		}
 		scope.upgraded = true
-		s := &webSocketState{
-			loop: loop, runtime: runtime, ctx: scope, done: make(chan struct{}),
+		socket := &webSocketState{
+			service: s, scope: scope, done: make(chan struct{}),
 			listeners: make(map[string][]goja.Callable), handlers: make(map[string]goja.Callable),
 		}
 		scope.closers.AddCloser(func() error {
-			s.closeConn(websocket.CloseServiceRestart)
-			s.finish()
+			socket.closeConn(websocket.CloseServiceRestart)
+			socket.finish()
 			return nil
 		})
-		response := newResponseObject(vm, loop, runtime, &webResponseState{
+		response := s.newResponseObject(vm, &webResponseState{
 			owner: scope, status: http.StatusSwitchingProtocols, headers: make(http.Header),
-			upgrade: s.serve,
+			send: socket.serve,
 		})
 		out := vm.NewObject()
-		_ = out.Set("socket", newWebSocketObject(vm, s))
+		_ = out.Set("socket", newWebSocketObject(vm, socket))
 		_ = out.Set("response", response)
 		return out, nil
 	})
@@ -70,47 +67,43 @@ func newWebSocketObject(vm *goja.Runtime, state *webSocketState) *goja.Object {
 	_ = obj.Set("CLOSING", 2)
 	_ = obj.Set("CLOSED", 3)
 	_ = obj.DefineAccessorProperty("readyState", vm.ToValue(func() int {
-		state.connMu.RLock()
-		defer state.connMu.RUnlock()
 		select {
 		case <-state.done:
 			return 3
 		default:
 		}
-		if state.conn == nil {
+		if state.conn.Load() == nil {
 			return 0
 		}
 		return 1
 	}), goja.Undefined(), goja.FLAG_FALSE, goja.FLAG_TRUE)
-	_ = obj.Set("addEventListener", func(name string, fn goja.Callable) {
+	_ = obj.Set("addEventListener", func(name string, listener goja.Value) {
+		fn := requireCallback(vm, "websocket listener", listener)
 		state.listeners[name] = append(state.listeners[name], fn)
 	})
 	_ = obj.Set("send", func(data goja.Value) *goja.Promise {
-		if state.unavailable() {
-			return rejectedPromise(vm, errSocketUnavailable)
+		conn, ok := state.currentConn()
+		if !ok {
+			return rejectedPromise(vm, invalidArgument("websocket is not open"))
 		}
 		messageType := websocket.TextMessage
-		payload, err := bodyBytesFromValue(vm, data)
+		b := state.service.host.Resources.Buffer()
+		payload, err := bodyBytesFromValue(vm, data, b, maxWebSocketMessageBytes)
 		if err != nil {
 			return rejectedPromise(vm, err)
 		}
-		if isNilish(data) {
-			messageType = websocket.BinaryMessage
-		} else if _, ok := data.Export().(string); !ok {
+		if _, ok := data.(goja.String); !ok {
 			messageType = websocket.BinaryMessage
 		}
-		return asyncVoidPromise(vm, state.loop, state.runtime, func() error {
-			conn, ok := state.currentConn()
-			if !ok {
-				return errors.New("websocket is not open")
-			}
-			if len(payload) > 1<<20 {
-				return errors.New("websocket message exceeds limit")
-			}
+		return asyncVoidPromise(vm, state.service, b, func() error {
 			state.writeMu.Lock()
 			_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 			err := conn.WriteMessage(messageType, payload)
 			state.writeMu.Unlock()
+			if err != nil && state.scope.Err() == nil {
+				state.closeConn(websocket.CloseInternalServerErr)
+				state.finish()
+			}
 			return err
 		})
 	})
@@ -118,6 +111,16 @@ func newWebSocketObject(vm *goja.Runtime, state *webSocketState) *goja.Object {
 		closeCode := websocket.CloseNormalClosure
 		if len(code) > 0 {
 			closeCode = code[0]
+		}
+		switch closeCode {
+		case websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseProtocolError,
+			websocket.CloseUnsupportedData, websocket.CloseInvalidFramePayloadData, websocket.ClosePolicyViolation,
+			websocket.CloseMessageTooBig, websocket.CloseInternalServerErr, websocket.CloseServiceRestart,
+			websocket.CloseTryAgainLater, 1014:
+		default:
+			if closeCode < 3000 || closeCode > 4999 {
+				panic(argumentError(vm, "invalid websocket close code"))
+			}
 		}
 		state.closeConn(closeCode)
 		state.finish()
@@ -135,27 +138,16 @@ func newWebSocketObject(vm *goja.Runtime, state *webSocketState) *goja.Object {
 	return obj
 }
 
-func (s *webSocketState) start() {
-	if s.runtime.startTask() {
-		go s.pingLoop()
+func (s *webSocketState) serve(_ http.Header) error {
+	writer, request := s.scope.writer, s.scope.req
+	select {
+	case <-s.done:
+		return errors.New("websocket closed before upgrade")
+	default:
 	}
-	if s.runtime.startTask() {
-		go s.readLoop()
-	} else {
-		s.finish()
-		return
-	}
-	s.dispatch("open", nil)
-}
-
-func (s *webSocketState) unavailable() bool {
-	return s.ctx.writer.IsWritten() && !s.activated.Load()
-}
-
-func (s *webSocketState) serve() error {
-	writer, request := s.ctx.writer, s.ctx.req
-	if s.unavailable() {
-		return errSocketUnavailable
+	// Both loops must be admitted before the HTTP connection is hijacked.
+	if err := s.service.host.Resources.StartTasks(2, true); err != nil {
+		return err
 	}
 	rejected := false
 	upgrader := websocket.Upgrader{
@@ -169,32 +161,31 @@ func (s *webSocketState) serve() error {
 			httpserver.Error(w, r, http.StatusText(status), status)
 		},
 	}
-	s.activated.Store(true)
 	conn, err := upgrader.Upgrade(writer, request, writer.Header().Clone())
 	if err != nil {
-		s.activated.Store(false)
+		s.service.host.Resources.FinishTasks(2, true)
 		if rejected {
 			return nil
 		}
 		return err
 	}
-	s.connMu.Lock()
-	conn.SetReadLimit(1 << 20)
-	s.conn = conn
-	s.connMu.Unlock()
-	s.ctx.closers.AddCloser(conn.Close)
-	s.start()
+	defer conn.Close()
+	conn.SetReadLimit(maxWebSocketMessageBytes)
+	s.conn.Store(conn)
+	go s.pingLoop()
+	go s.readLoop()
 	<-s.done
+	s.dispatch("close", nil)
 	return nil
 }
 
 func (s *webSocketState) pingLoop() {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
-	defer s.runtime.finishTask()
+	defer s.service.host.Resources.FinishTasks(1, true)
 	for {
 		select {
-		case <-s.ctx.Done():
+		case <-s.scope.Done():
 			s.closeConn(websocket.CloseServiceRestart)
 			s.finish()
 			return
@@ -207,8 +198,8 @@ func (s *webSocketState) pingLoop() {
 			}
 			if err := conn.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(5*time.Second)); err != nil {
 				slog.Debug("websocket ping failed", "error", err)
-				s.dispatch("error", map[string]any{"error": err.Error()})
-				s.closeConn(websocket.CloseAbnormalClosure)
+				s.dispatch("error", err.Error())
+				s.closeConn(websocket.CloseInternalServerErr)
 				s.finish()
 				return
 			}
@@ -217,31 +208,50 @@ func (s *webSocketState) pingLoop() {
 }
 
 func (s *webSocketState) readLoop() {
-	defer s.runtime.finishTask()
+	defer s.service.host.Resources.FinishTasks(1, true)
 	defer s.finish()
+	s.dispatch("open", nil)
 	for {
 		conn, ok := s.currentConn()
 		if !ok {
 			return
 		}
-		messageType, payload, err := conn.ReadMessage()
+		messageType, reader, err := conn.NextReader()
 		if err != nil {
-			s.dispatch("close", nil)
+			return
+		}
+		budget := s.service.host.Resources.Buffer()
+		payload, err := budget.ReadAll(reader, -1, maxWebSocketMessageBytes)
+		if err != nil {
+			budget.Release()
+			switch {
+			case errors.Is(err, script.ErrLimit), errors.Is(err, websocket.ErrReadLimit):
+				s.closeConn(websocket.CloseMessageTooBig)
+			case errors.Is(err, script.ErrBusy):
+				s.closeConn(websocket.CloseTryAgainLater)
+			default:
+				s.closeConn(websocket.CloseInternalServerErr)
+			}
 			return
 		}
 		switch messageType {
 		case websocket.TextMessage:
-			s.dispatch("message", map[string]any{"data": string(payload)})
+			s.dispatch("message", string(payload))
 		case websocket.BinaryMessage:
-			s.dispatch("message", map[string]any{"data": append([]byte(nil), payload...)})
+			s.dispatch("message", payload)
 		}
+		budget.Release()
 	}
 }
 
 func (s *webSocketState) currentConn() (*websocket.Conn, bool) {
-	s.connMu.RLock()
-	defer s.connMu.RUnlock()
-	return s.conn, s.conn != nil
+	select {
+	case <-s.done:
+		return nil, false
+	default:
+		conn := s.conn.Load()
+		return conn, conn != nil
+	}
 }
 
 func (s *webSocketState) finish() {
@@ -259,20 +269,38 @@ func (s *webSocketState) closeConn(code int) {
 	_ = conn.Close()
 }
 
-func (s *webSocketState) dispatch(name string, payload map[string]any) {
-	s.runtime.runOnLoop(s.loop, func(vm *goja.Runtime) {
-		previous := s.runtime.current
-		s.runtime.current = s.ctx
-		defer func() { s.runtime.current = previous }()
-		event := vm.NewObject()
-		for key, value := range payload {
-			_ = event.Set(key, value)
+func (s *webSocketState) dispatch(name string, payload any) {
+	// A busy VM must apply backpressure to the reader. A callback can still
+	// await I/O or a subsequent message without blocking the next read.
+	delivered := make(chan struct{})
+	if !s.service.loop.RunOnLoop(func(vm *goja.Runtime) {
+		defer close(delivered)
+		if s.service.host.Resources.Closing() || s.scope.Err() != nil {
+			return
 		}
-		for _, fn := range s.listeners[name] {
-			_, _ = fn(goja.Undefined(), event)
-		}
-		if handler := s.handlers[name]; handler != nil {
-			_, _ = handler(goja.Undefined(), event)
-		}
-	})
+		s.service.run(s.scope, func() {
+			event := vm.NewObject()
+			switch name {
+			case "message":
+				if data, ok := payload.([]byte); ok {
+					payload = uint8ArrayValue(vm, data)
+				}
+				_ = event.Set("data", payload)
+			case "error":
+				_ = event.Set("error", payload)
+			}
+			for _, fn := range s.listeners[name] {
+				s.scope.invokeCallback(vm, "websocket "+name, fn, goja.Undefined(), event)
+			}
+			if handler := s.handlers[name]; handler != nil {
+				s.scope.invokeCallback(vm, "websocket "+name, handler, goja.Undefined(), event)
+			}
+		})
+	}) {
+		return
+	}
+	select {
+	case <-delivered:
+	case <-s.scope.Done():
+	}
 }

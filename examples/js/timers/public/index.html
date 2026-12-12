@@ -3,10 +3,16 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>JS Event Loop Example</title>
+    <title>异步定时器</title>
+    <style>
+        :root { color-scheme: light dark; font: 1rem/1.6 system-ui, sans-serif; }
+        body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; overflow-wrap: anywhere; }
+        h1 { font-size: clamp(1.5rem, 5vw, 2rem); line-height: 1.25; }
+    </style>
 </head>
 <body>
-<h1>JS Event Loop Example</h1>
-<p>打开 <a href="./events">GET /events</a> 运行计时器。以 <code>-debug</code> 启动预览，可在诊断入口用响应的 <code>X-Request-ID</code> 查询日志。</p>
+<h1>异步定时器</h1>
+<p><a href="./events">GET /events</a> 每秒记录一次日志，五秒后返回结果。</p>
+<p>用 <code>-debug</code> 启动预览后，可在管理端口用响应头 <code>X-Request-ID</code> 的值查询 <code>/debug/{id}</code>。</p>
 </body>
 </html>

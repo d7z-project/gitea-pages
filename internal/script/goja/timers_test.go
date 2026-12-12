@@ -4,10 +4,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"gopkg.d7z.net/gitea-pages/internal/script"
 )
 
 func TestTimerCapacityTracksLiveTimers(t *testing.T) {
-	s, err := Start(t.Context(), Host{}, "timers.js", `
+	s := startTestService(t, script.Host{}, `
 serve(async () => {
     const noop = () => {};
     for (let i = 0; i < 1050; i++) {
@@ -21,7 +23,7 @@ serve(async () => {
     try {
         setImmediate(noop);
     } catch (error) {
-        full = error.message === "timer limit exceeded";
+        full = error.code === "LIMIT_EXCEEDED";
     }
     if (!full) throw new Error("expected limit on live timers");
 
@@ -35,14 +37,6 @@ serve(async () => {
     return http.text("ok");
 });
 `)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		s.Close()
-		s.Wait()
-	})
-	s.Activate()
 	w := httptest.NewRecorder()
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
 	s.ServeHTTP(w, r)

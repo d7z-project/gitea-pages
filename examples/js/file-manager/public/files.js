@@ -1,3 +1,4 @@
+const workspace = document.querySelector(".workspace");
 const entries = document.getElementById("entries");
 const output = document.getElementById("output");
 const status = document.getElementById("status");
@@ -9,7 +10,6 @@ const directoryName = document.getElementById("directory-name");
 const dateFormat = new Intl.DateTimeFormat("zh-CN", {dateStyle: "medium", timeStyle: "short"});
 let directory = {path: "", parent: ""};
 let uploadLimit = 0;
-let busy = false;
 
 function formatBytes(bytes) {
     const units = ["B", "KiB", "MiB", "GiB"];
@@ -82,8 +82,9 @@ function showDirectory(payload) {
 }
 
 async function run(operation, success = "") {
-    if (busy) return;
-    busy = true;
+    if (workspace.inert) return;
+    workspace.inert = true;
+    workspace.setAttribute("aria-busy", "true");
     status.hidden = true;
     status.removeAttribute("data-error");
     try {
@@ -97,7 +98,8 @@ async function run(operation, success = "") {
         status.setAttribute("data-error", "");
         status.hidden = false;
     } finally {
-        busy = false;
+        workspace.inert = false;
+        workspace.removeAttribute("aria-busy");
         up.disabled = !directory.path;
     }
 }
@@ -111,7 +113,7 @@ const postJSON = (endpoint, body) => request(`./files/${endpoint}`, {
 
 entries.addEventListener("click", (event) => {
     const target = event.target.closest("button[data-action]");
-    if (!target || busy) return;
+    if (!target) return;
     const item = directory.items[Number(target.dataset.index)];
     switch (target.dataset.action) {
         case "open":
@@ -166,8 +168,8 @@ uploadForm.addEventListener("submit", (event) => {
 });
 
 void request("./files/config").then((payload) => {
-    uploadLimit = payload.maxRequestBodyBytes;
-    document.getElementById("upload-limit").textContent = uploadLimit > 0 ? `单次上传上限 ${formatBytes(uploadLimit)}` : "上传大小不限";
+    uploadLimit = payload.maxUploadBytes;
+    document.getElementById("upload-limit").textContent = `单次上传上限 ${formatBytes(uploadLimit)}`;
 }).catch(() => {
     document.getElementById("upload-limit").textContent = "无法读取上传上限。";
 });

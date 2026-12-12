@@ -1,5 +1,5 @@
 serve(async function(request) {
-    const target = new URL("./fixtures/assets/hello.txt", request.url).toString();
+    const target = new URL(request.sitePath + "fixtures/assets/hello.txt", request.url).toString();
     const outbound = new Request(target, {
         method: "GET",
         headers: {
@@ -11,7 +11,7 @@ serve(async function(request) {
 
     const blob = await Response.json({
         target,
-        ok: true,
+        ok: upstream.ok,
     }).blob();
 
     return Response.json({

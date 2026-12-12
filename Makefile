@@ -12,7 +12,7 @@ endif
 SERVER_BINARY := gitea-pages$(GO_BINARY_SUFFIX)
 PREVIEW_BINARY := pages-preview$(GO_BINARY_SUFFIX)
 GO_BUILD := CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"
-GO_SOURCES := $(shell find cmd internal -type f \( -name '*.go' -o -name '*.html' \))
+GO_SOURCES := $(shell find cmd internal -type f \( -name '*.go' -o -name '*.html' -o -name '*.js' \))
 EXAMPLE_ROOTS := $(wildcard examples/js/*/.pages.yaml examples/static/*/.pages.yaml examples/static/*/index.html)
 EXAMPLE_DIRS := $(patsubst %/,%,$(sort $(dir $(EXAMPLE_ROOTS))))
 EXAMPLE_FILES := $(shell find $(EXAMPLE_DIRS) -type f \( -name '.pages.yaml' -o -name '*.js' \
@@ -64,7 +64,8 @@ releases:
 
 .PHONY: check-types
 check-types:
-	@"$(NPM)" exec --yes --package=typescript@5.9.3 -- tsc --strict --noEmit --lib es2022,webworker $(TYPESCRIPT_DIR)/globals.d.ts
+	@"$(NPM)" exec --yes --package=typescript@5.9.3 -- tsc --strict --noEmit --lib es2022,webworker \
+		--allowJs --checkJs --moduleDetection force $(TYPESCRIPT_DIR)/globals.d.ts examples/js/*/app/*.js
 
 .PHONY: publish-types
 publish-types:
@@ -99,4 +100,4 @@ check-examples: $(PREVIEW_BINARY)
 	@set -e; for dir in $(EXAMPLE_DIRS); do ./$(PREVIEW_BINARY) -check -dir "$$dir"; done
 
 $(EXAMPLE_DIRS): $(PREVIEW_BINARY)
-	@./$(PREVIEW_BINARY) -dir "$@"
+	@./$(PREVIEW_BINARY) -dir "$@" -watch

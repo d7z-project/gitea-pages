@@ -10,51 +10,54 @@ import (
 	"mime/multipart"
 	"net/http"
 	nurl "net/url"
+	"reflect"
 	"strings"
 
 	"github.com/dop251/goja"
-	"github.com/dop251/goja_nodejs/eventloop"
+	"gopkg.d7z.net/gitea-pages/internal/script"
 )
 
 // Only the VM claims a body. Buffered bodies share immutable bytes across
 // clones, while a network stream has a single reader.
 type webBody struct {
-	data   []byte
-	stream io.ReadCloser
-	used   bool
+	data     []byte
+	stream   io.ReadCloser
+	used     bool
+	length   int64
+	incoming bool
 }
 
 func (b *webBody) checkClone() error {
 	if b.used {
-		return errors.New("body stream already read")
+		return invalidArgument("body stream already read")
 	}
 	if b.stream != nil {
-		return errors.New("body stream cannot be cloned")
+		return invalidArgument("body stream cannot be cloned")
 	}
 	return nil
 }
 
 func (b *webBody) claim() error {
 	if b.used {
-		return errors.New("body stream already read")
+		return invalidArgument("body stream already read")
 	}
 	b.used = b.stream != nil || len(b.data) != 0
 	return nil
 }
 
-func (b *webBody) attach(vm *goja.Runtime, obj *goja.Object, headers http.Header, loop *eventloop.EventLoop, runtime *runtimeState) {
+func (b *webBody) attach(vm *goja.Runtime, obj *goja.Object, headers http.Header, s *instance) {
 	body := goja.Null()
 	if b.stream != nil || len(b.data) != 0 {
 		stream := vm.NewObject()
-		_ = stream.Set("getReader", func() (*goja.Object, error) {
+		_ = stream.Set("getReader", func() *goja.Object {
 			if err := b.claim(); err != nil {
-				return nil, err
+				panic(hostError(vm, err))
 			}
 			reader := b.stream
 			if reader == nil {
 				reader = io.NopCloser(bytes.NewReader(b.data))
 			}
-			return newReadableStreamObject(vm, loop, runtime, &readableStreamState{reader: reader}), nil
+			return s.newReadableStreamObject(vm, &byteStream[io.ReadCloser]{handle: reader})
 		})
 		body = stream
 	}
@@ -66,13 +69,24 @@ func (b *webBody) attach(vm *goja.Runtime, obj *goja.Object, headers http.Header
 		if err := b.claim(); err != nil {
 			return rejectedPromise(vm, err)
 		}
-		return asyncValuePromise(vm, loop, runtime, func() ([]byte, error) {
+		budget := s.host.Resources.Buffer()
+		promise := asyncValuePromise(vm, s, budget, func() ([]byte, error) {
 			if b.stream == nil {
-				return b.data, nil
+				return b.data, budget.Grow(int64(len(b.data)))
 			}
 			defer func() { _ = b.stream.Close() }()
-			return io.ReadAll(b.stream)
+			limit := s.host.Resources.Limits.MaxBufferBytes
+			data, err := budget.ReadAll(b.stream, b.length, limit)
+			if errors.Is(err, script.ErrLimit) && b.incoming {
+				err = &http.MaxBytesError{Limit: limit}
+			}
+			return data, err
 		}, transform)
+		// Admission can fail before the reader starts. Keep the body usable.
+		if promise.State() == goja.PromiseStateRejected {
+			b.used = false
+		}
+		return promise
 	}
 	_ = obj.Set("text", func() *goja.Promise {
 		return bodyPromise(func(vm *goja.Runtime, data []byte) (goja.Value, error) {
@@ -91,14 +105,22 @@ func (b *webBody) attach(vm *goja.Runtime, obj *goja.Object, headers http.Header
 			return vm.ToValue(decoded), nil
 		})
 	})
+	// A stream read owns its result. Only buffered bodies can share bytes
+	// with a clone, which must be isolated from mutations by JS.
+	mutable := func(data []byte) []byte {
+		if b.stream == nil {
+			return bytes.Clone(data)
+		}
+		return data
+	}
 	_ = obj.Set("arrayBuffer", func() *goja.Promise {
 		return bodyPromise(func(vm *goja.Runtime, data []byte) (goja.Value, error) {
-			return vm.ToValue(vm.NewArrayBuffer(bytes.Clone(data))), nil
+			return vm.ToValue(vm.NewArrayBuffer(mutable(data))), nil
 		})
 	})
 	_ = obj.Set("bytes", func() *goja.Promise {
 		return bodyPromise(func(vm *goja.Runtime, data []byte) (goja.Value, error) {
-			return uint8ArrayValue(vm, data), nil
+			return uint8ArrayValue(vm, mutable(data)), nil
 		})
 	})
 	_ = obj.Set("blob", func() *goja.Promise {
@@ -128,7 +150,7 @@ func newBlobObject(vm *goja.Runtime, data []byte, contentType string) *goja.Obje
 		return resolvedPromise(vm, vm.ToValue(vm.NewArrayBuffer(bytes.Clone(data))))
 	})
 	_ = obj.Set("bytes", func() *goja.Promise {
-		return resolvedPromise(vm, uint8ArrayValue(vm, data))
+		return resolvedPromise(vm, uint8ArrayValue(vm, bytes.Clone(data)))
 	})
 	return obj
 }
@@ -181,10 +203,13 @@ func newFormDataObject(vm *goja.Runtime, values map[string][]string) *goja.Objec
 		}
 		return result
 	})
-	_ = obj.Set("forEach", func(fn goja.Callable) {
+	_ = obj.Set("forEach", func(callback goja.Value) {
+		fn := requireCallback(vm, "forEach", callback)
 		for key, items := range values {
 			for _, value := range items {
-				_, _ = fn(goja.Undefined(), vm.ToValue(value), vm.ToValue(key), obj)
+				if _, err := fn(goja.Undefined(), vm.ToValue(value), vm.ToValue(key), obj); err != nil {
+					panic(err)
+				}
 			}
 		}
 	})
@@ -225,33 +250,54 @@ func parseFormData(contentType string, data []byte) (map[string][]string, error)
 		}
 		return result, nil
 	default:
-		return nil, fmt.Errorf("unsupported form data content-type: %s", contentType)
+		return nil, fmt.Errorf("%w: unsupported form data content-type: %s", script.ErrInvalid, contentType)
 	}
 }
 
-func bodyBytesFromValue(vm *goja.Runtime, value goja.Value) ([]byte, error) {
+// Read the visible range before copying. Typed arrays can share a much
+// larger backing store and scripts may mutate them after handing them off.
+func bodyBytesFromValue(vm *goja.Runtime, value goja.Value, b *script.Buffer, limit int64) ([]byte, error) {
 	if isNilish(value) {
 		return nil, nil
 	}
-	switch current := value.Export().(type) {
-	case nil:
-		return nil, nil
-	case string:
-		return []byte(current), nil
-	case []byte:
-		return append([]byte(nil), current...), nil
-	case goja.ArrayBuffer:
-		return append([]byte(nil), current.Bytes()...), nil
-	default:
-		if bs, ok := arrayBufferViewBytes(vm, value); ok {
-			return bs, nil
+	if str, ok := value.(goja.String); ok {
+		if int64(str.Length()) > limit {
+			return nil, script.ErrLimit
 		}
-		return nil, fmt.Errorf("unsupported body type: %T", current)
+		text := str.String()
+		if int64(len(text)) > limit {
+			return nil, script.ErrLimit
+		}
+		if err := b.Grow(int64(len(text))); err != nil {
+			return nil, err
+		}
+		return []byte(text), nil
 	}
+	var data []byte
+	switch value.ExportType() {
+	case reflect.TypeFor[goja.ArrayBuffer]():
+		data = value.Export().(goja.ArrayBuffer).Bytes()
+	case reflect.TypeFor[[]byte]():
+		data = value.Export().([]byte)
+	default:
+		var ok bool
+		data, ok = arrayBufferViewBytes(vm, value)
+		if !ok {
+			return nil, fmt.Errorf("%w: unsupported body type", script.ErrInvalid)
+		}
+	}
+	if int64(len(data)) > limit {
+		return nil, script.ErrLimit
+	}
+	if err := b.Grow(int64(len(data))); err != nil {
+		return nil, err
+	}
+	return bytes.Clone(data), nil
 }
 
+// uint8ArrayValue transfers ownership of data to the VM.
 func uint8ArrayValue(vm *goja.Runtime, data []byte) goja.Value {
-	buffer := vm.ToValue(vm.NewArrayBuffer(bytes.Clone(data)))
+	buffer := vm.ToValue(vm.NewArrayBuffer(data))
 	value, err := vm.New(vm.Get("Uint8Array"), buffer)
 	if err != nil {
 		panic(err)

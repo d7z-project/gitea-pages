@@ -1,5 +1,9 @@
 version: 1
 routes:
+  - path: /downloads
+    static:
+      root: downloads
+      cache_control: "public, max-age=60"
   - path: /app
     static:
       root: public/app

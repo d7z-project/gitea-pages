@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v3"
+	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/idna"
 	"gopkg.d7z.net/gitea-pages/internal/artifact"
+	"gopkg.d7z.net/gitea-pages/internal/script"
 )
 
 var archiveLimits = artifact.Limits{MaxTarGzBytes: 256 << 20, MaxSiteBytes: 512 << 20, MaxFileBytes: 128 << 20, MaxEntries: 20000}
@@ -26,7 +28,13 @@ type ServerConfig struct {
 	MaxRequestBodyBytes int64             `yaml:"max_request_body_bytes"`
 	DrainTimeout        time.Duration     `yaml:"drain_timeout"`
 	ErrorPage           string            `yaml:"error_page"`
+	Assets              AssetConfig       `yaml:"assets"`
 	StaticCache         StaticCacheConfig `yaml:"static_cache"`
+}
+
+type AssetConfig struct {
+	Directory    string `yaml:"directory"`
+	CacheControl string `yaml:"cache_control"`
 }
 
 type StaticCacheConfig struct {
@@ -46,13 +54,14 @@ type GiteaConfig struct {
 }
 
 type ScriptConfig struct {
-	MaxInstances        int           `yaml:"max_instances"`
-	IdleTimeout         time.Duration `yaml:"idle_timeout"`
-	AllowedHosts        []string      `yaml:"allowed_hosts"`
-	AllowPrivateNetwork bool          `yaml:"allow_private_network"`
-	KVURL               string        `yaml:"kv_url"`
-	StorageURL          string        `yaml:"storage_url"`
-	EventsURL           string        `yaml:"events_url"`
+	script.Limits       `yaml:",inline"`
+	MaxInstances        int            `yaml:"max_instances"`
+	IdleTimeout         *time.Duration `yaml:"idle_timeout"`
+	AllowedHosts        []string       `yaml:"allowed_hosts"`
+	AllowPrivateNetwork bool           `yaml:"allow_private_network"`
+	KVURL               string         `yaml:"kv_url"`
+	StorageURL          string         `yaml:"storage_url"`
+	EventsURL           string         `yaml:"events_url"`
 }
 
 type DataConfig struct {
@@ -84,10 +93,23 @@ func (c *Config) prepare(preview bool) error {
 	c.Gitea.SyncInterval = cmp.Or(c.Gitea.SyncInterval, 30*time.Second)
 	c.Gitea.OfflineGracePeriod = cmp.Or(c.Gitea.OfflineGracePeriod, 24*time.Hour)
 	c.Server.DrainTimeout = cmp.Or(c.Server.DrainTimeout, 30*time.Second)
-	c.Server.MaxRequestBodyBytes = cmp.Or(c.Server.MaxRequestBodyBytes, 16<<20)
-	c.Scripts.MaxInstances = cmp.Or(c.Scripts.MaxInstances, 64)
-	c.Scripts.IdleTimeout = cmp.Or(c.Scripts.IdleTimeout, 15*time.Minute)
+	c.Server.MaxRequestBodyBytes = cmp.Or(c.Server.MaxRequestBodyBytes, 64<<20)
+	c.Scripts.MaxInstances = cmp.Or(c.Scripts.MaxInstances, 128)
+	if c.Scripts.IdleTimeout == nil {
+		c.Scripts.IdleTimeout = new(15 * time.Minute)
+	}
+	if err := c.Scripts.Limits.Prepare(); err != nil {
+		return err
+	}
 	c.Data.MaxReleaseStorageBytes = cmp.Or(c.Data.MaxReleaseStorageBytes, 10<<30)
+	assets := &c.Server.Assets
+	if !httpguts.ValidHeaderFieldValue(assets.CacheControl) {
+		return errors.New("invalid server.assets.cache_control")
+	}
+	assets.CacheControl = cmp.Or(strings.TrimSpace(assets.CacheControl), "public, max-age=3600, must-revalidate")
+	if preview {
+		assets.CacheControl = "no-cache"
+	}
 	cache := &c.Server.StaticCache
 	cache.MaxEntries = cmp.Or(cache.MaxEntries, 4096)
 	cache.MaxBytes = cmp.Or(cache.MaxBytes, 64<<20)
@@ -105,8 +127,8 @@ func (c *Config) prepare(preview bool) error {
 		return errors.New("server.max_request_body_bytes must be positive")
 	case c.Scripts.MaxInstances < 0:
 		return errors.New("scripts.max_instances must be positive")
-	case c.Scripts.IdleTimeout < 0:
-		return errors.New("scripts.idle_timeout must be positive")
+	case *c.Scripts.IdleTimeout < 0:
+		return errors.New("scripts.idle_timeout cannot be negative")
 	case c.Data.MaxReleaseStorageBytes < 0:
 		return errors.New("data.max_release_storage_bytes must be positive")
 	case cache.MaxEntries < 0:
@@ -132,7 +154,7 @@ func LoadConfig(name string) (Config, error) {
 		return c, fmt.Errorf("%s: %w", name, err)
 	}
 	c.Server.Listen = cmp.Or(c.Server.Listen, "127.0.0.1:8080")
-	for _, path := range []*string{&c.Server.ErrorPage, &c.Gitea.InstanceTokenFile, &c.Data.Directory} {
+	for _, path := range []*string{&c.Server.ErrorPage, &c.Server.Assets.Directory, &c.Gitea.InstanceTokenFile, &c.Data.Directory} {
 		if *path != "" && !filepath.IsAbs(*path) {
 			*path = filepath.Join(filepath.Dir(name), *path)
 		}

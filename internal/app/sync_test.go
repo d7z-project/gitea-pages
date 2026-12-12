@@ -271,7 +271,7 @@ func TestCursorResetReplacesRevokedHistory(t *testing.T) {
 }
 
 func TestInterruptedRevocationAcrossRestart(t *testing.T) {
-	hash, blob := packFixture(t, scriptFixture(t, "always_on", `serve(() => http.text("hello"))`))
+	hash, blob := packFixture(t, scriptFixture(t, `page.onActivate(()=>setInterval(()=>{},60000));serve(() => http.text("hello"))`))
 	for _, test := range []struct {
 		name        string
 		change      func(*giteasync.Site)
@@ -310,9 +310,7 @@ func TestInterruptedRevocationAcrossRestart(t *testing.T) {
 			} else {
 				visit(t, next, testRepoURL+"/api", http.StatusNotFound, "")
 			}
-			next.scripts.mu.Lock()
-			residents := len(next.scripts.residents)
-			next.scripts.mu.Unlock()
+			background := next.scripts.Stats().Background
 			status := httptest.NewRecorder()
 			next.Management().ServeHTTP(status, httptest.NewRequest(http.MethodGet, "/status", nil))
 			var view struct {
@@ -325,8 +323,8 @@ func TestInterruptedRevocationAcrossRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			current := view.Sites[1]
-			if (residents != 0) != test.keepDefault || (current.Actual != "") != test.keepDefault || current.Default != test.keepDefault || current.Custom || current.Pending {
-				t.Fatalf("residents=%d, status=%s", residents, status.Body.String())
+			if (background != 0) != test.keepDefault || (current.Actual != "") != test.keepDefault || current.Default != test.keepDefault || current.Custom || current.Pending {
+				t.Fatalf("background=%d, status=%s", background, status.Body.String())
 			}
 			if err := next.reportPublication(ctx, 1); err != nil {
 				t.Fatal(err)
@@ -354,7 +352,7 @@ func TestInterruptedRevocationAcrossRestart(t *testing.T) {
 func TestInvalidCandidateRestoresLastReleaseAfterInterruption(t *testing.T) {
 	ctx := t.Context()
 	hash, blob := makeArtifact(t, "working")
-	invalid, bad := packFixture(t, scriptFixture(t, "on_demand", "invalid +"))
+	invalid, bad := packFixture(t, scriptFixture(t, "invalid +"))
 	remote := &fakeGitea{sites: map[int64]giteasync.Site{1: desired(1, 1, hash)}, upper: 1, blobs: map[string][]byte{hash: blob, invalid: bad}}
 	pages, cfg := remoteApp(t, remote)
 	syncAndPublish(t, pages)
@@ -415,6 +413,9 @@ func TestDomainConflictReconcilesPendingResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	visit(t, pages, "http://"+testCustom+"/", http.StatusNotFound, "")
+	if s := pages.scriptStatus(1, pages.active[1]); s.State != "degraded" || !s.Default || s.Custom || !s.Current {
+		t.Fatalf("conflicting domain: %+v", s)
+	}
 	if err := pages.reportPublication(ctx, 1); err != errObsolete {
 		t.Fatalf("stale report: %v", err)
 	}

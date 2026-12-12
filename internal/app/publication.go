@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/gitea-pages/internal/giteasync"
+	"gopkg.d7z.net/gitea-pages/internal/script"
 )
 
 func (a *App) needsPublicationLocked(site giteasync.Site, target targetVersion) bool {
@@ -32,7 +32,7 @@ func (a *App) needsPublicationLocked(site giteasync.Site, target targetVersion) 
 	if result != nil && !result.ConfigApplied {
 		return true
 	}
-	expected := a.routes.Load().byRepo[site.RepoID]
+	expected := a.routes.Load().byRepo[site.RepoID].authorized
 	return current.version.Default != expected.standard || current.version.Custom != (target.CustomAllowed && expected.custom)
 }
 
@@ -51,19 +51,15 @@ func (a *App) restorableLocked(id int64) *activeVersion {
 		return nil
 	}
 	site := a.effectiveSiteLocked(id)
-	if !hasPublishableContent(site) || version.Site.OwnerName != site.OwnerName {
+	if !hasPublishableContent(site) {
 		return nil
 	}
+	allowed := *version
 	if table := a.routes.Load(); table != nil && table.ready {
-		allowed := table.authorized(*version)
-		if !allowed.Default && !allowed.Custom {
-			return nil
-		}
+		allowed = table.authorized(allowed)
 	}
-	if version.Default && !a.rootRestricted && version.Root == a.syncState.Root && version.Site.RepoName == site.RepoName {
-		return version
-	}
-	if version.Custom && sameDomain(version.Site, site) && customAllowed(site, a.syncState.RequireTXT || a.txtRestricted, time.Now()) {
+	routes := allowed.matchingRoutes(site, a.syncState.Root)
+	if routes.standard && !a.rootRestricted || routes.custom && customAllowed(site, a.syncState.RequireTXT || a.txtRestricted, time.Now()) {
 		return version
 	}
 	return nil
@@ -139,12 +135,7 @@ func (a *App) activateRestoredLocked(release *activeRelease, table *routeTable) 
 	if !release.version.Default && !release.version.Custom {
 		return errObsolete
 	}
-	if !a.fitsResidentsLocked(id, release) {
-		return errScriptCapacity
-	}
-	for _, service := range release.services {
-		service.publish()
-	}
+
 	a.active[id] = release
 	return nil
 }
@@ -224,24 +215,32 @@ func (a *App) publish(ctx context.Context, id int64) error {
 		return a.applyPublication(ctx, site, target, nil, err, code)
 	}
 	defer unpin()
+	// A domain-only change keeps the same service identity, background
+	// work and open connections on the addresses that remain authorized.
+	a.mu.RLock()
+	existing := a.active[id]
+	if existing != nil {
+		prior := existing.version.Site
+		if prior.OwnerName != site.OwnerName || prior.RepoName != site.RepoName || prior.TarGzSHA256 != site.TarGzSHA256 {
+			existing = nil
+		}
+	}
+	a.mu.RUnlock()
+	if existing != nil {
+		return a.applyPublication(ctx, site, target, existing, nil, "")
+	}
 	v, err := a.prepareRelease(ctx, site, root, dir)
 	if err != nil {
+		if errors.Is(err, script.ErrBusy) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return err
+		}
 		code := giteasync.ErrorRouteApplyFailed
 		if errors.Is(err, errInvalid) {
 			code = giteasync.ErrorContentInvalid
 		}
 		return a.applyPublication(ctx, site, target, nil, err, code)
 	}
-	standard, domain := siteRoutes(site, root, target.CustomAllowed)
-	v.version.Default, v.version.Custom = standard.host != "", domain.host != ""
-	var code giteasync.ErrorCode
-	switch {
-	case !v.version.Default || target.CustomAllowed && !v.version.Custom:
-		code = giteasync.ErrorEntryProbeFailed
-	case site.CustomDomain != nil && !target.CustomAllowed:
-		code = giteasync.ErrorTXTInvalid
-	}
-	if err = a.applyPublication(ctx, site, target, v, nil, code); err != nil {
+	if err = a.applyPublication(ctx, site, target, v, nil, ""); err != nil {
 		v.close()
 	}
 	return err
@@ -257,12 +256,9 @@ func (a *App) applyPublication(ctx context.Context, site giteasync.Site, target 
 	}
 	if v != nil {
 		a.refreshRoutesLocked(time.Now())
-		v.version = a.routes.Load().authorized(v.version)
-	}
-	if v != nil && !a.fitsResidentsLocked(id, v) {
-		cause = fmt.Errorf("%w: always_on services exceed scripts.max_instances", errScriptCapacity)
-		code = giteasync.ErrorRouteApplyFailed
-		v = nil
+		if v.ctx.Err() != nil {
+			return errObsolete
+		}
 	}
 	r := a.records[id]
 	r.ID = id
@@ -279,10 +275,17 @@ func (a *App) applyPublication(ctx context.Context, site giteasync.Site, target 
 	} else if v == nil {
 		r.Active = nil
 	} else {
-		if code == "" && (!v.version.Default || target.CustomAllowed && !v.version.Custom) {
+		standard, domain := siteRoutes(site, a.syncState.Root, target.CustomAllowed)
+		version := a.routes.Load().authorized(activeVersion{Site: site, Root: a.syncState.Root, Default: standard.host != "", Custom: domain.host != ""})
+		switch {
+		case standard.host == "" || target.CustomAllowed && domain.host == "":
+			code = giteasync.ErrorEntryProbeFailed
+		case site.CustomDomain != nil && !target.CustomAllowed:
+			code = giteasync.ErrorTXTInvalid
+		case !version.Default || target.CustomAllowed && !version.Custom:
 			code = giteasync.ErrorRouteApplyFailed
 		}
-		r.Active = &v.version
+		r.Active = &version
 	}
 	r.Failure = code
 	r.Pending = &giteasync.DeploymentResult{
@@ -291,8 +294,8 @@ func (a *App) applyPublication(ctx context.Context, site giteasync.Site, target 
 	}
 	if r.Active != nil {
 		r.Pending.ActualTarGzSHA256 = r.Active.Site.TarGzSHA256
-		r.Pending.DefaultPublished = v != nil && v.version.Default
-		r.Pending.CustomPublished = v != nil && v.version.Custom
+		r.Pending.DefaultPublished = v != nil && r.Active.Default
+		r.Pending.CustomPublished = v != nil && r.Active.Custom
 	}
 	if r.Reported != nil && *r.Reported == *r.Pending {
 		r.Pending = nil
@@ -307,11 +310,7 @@ func (a *App) applyPublication(ctx context.Context, site giteasync.Site, target 
 			a.retireLocked(old, v == nil)
 		}
 		if v != nil {
-			if v.version.Default || v.version.Custom {
-				for _, s := range v.services {
-					s.publish()
-				}
-			}
+			v.version = *r.Active
 			a.active[id] = v
 		} else {
 			delete(a.active, id)
@@ -339,8 +338,8 @@ func (a *App) canReportLocked(record record) bool {
 	if active == nil || active.version.Site.TarGzSHA256 != result.ActualTarGzSHA256 {
 		return false
 	}
-	version := a.routes.Load().authorized(active.version)
-	return (!result.DefaultPublished || version.Default) && (!result.CustomPublished || version.Custom)
+	published := a.routes.Load().byRepo[record.ID].published
+	return (!result.DefaultPublished || published.standard) && (!result.CustomPublished || published.custom)
 }
 
 func (a *App) reportPublication(ctx context.Context, id int64) error {

@@ -15,8 +15,13 @@ jobs:
         uses: actions/setup-go@v7.1.0
         with:
           go-version: '1.27'
-      - name: Check Go and examples
-        run: make test lint check-examples
+      - name: Set up Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Check Go, examples and TypeScript declarations
+        run: make test lint check-examples check-types
       - name: Build releases
         run: make releases
       - name: Create GitHub Release

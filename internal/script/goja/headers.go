@@ -66,9 +66,12 @@ func newHeadersObject(vm *goja.Runtime, header http.Header) *goja.Object {
 		}
 		return entries
 	})
-	_ = obj.Set("forEach", func(fn goja.Callable) {
+	_ = obj.Set("forEach", func(callback goja.Value) {
+		fn := requireCallback(vm, "forEach", callback)
 		for key, items := range header {
-			_, _ = fn(goja.Undefined(), vm.ToValue(strings.Join(items, ", ")), vm.ToValue(strings.ToLower(key)), obj)
+			if _, err := fn(goja.Undefined(), vm.ToValue(strings.Join(items, ", ")), vm.ToValue(strings.ToLower(key)), obj); err != nil {
+				panic(err)
+			}
 		}
 	})
 	return obj

@@ -2,13 +2,13 @@ package goja
 
 import (
 	"context"
-	"errors"
+	"math"
 	"net/http"
 	"strings"
 
 	"github.com/dop251/goja"
-	"github.com/dop251/goja_nodejs/eventloop"
 	"gopkg.d7z.net/gitea-pages/internal/httpserver"
+	"gopkg.d7z.net/gitea-pages/internal/script"
 )
 
 const internalRequestKey = "__page_internal_request__"
@@ -24,18 +24,20 @@ type webRequestState struct {
 	abort    *abortSignalState
 }
 
-func installRequest(vm *goja.Runtime, loop *eventloop.EventLoop, runtime *runtimeState) error {
+func (s *instance) installRequest(vm *goja.Runtime) error {
 	ctor := func(call goja.ConstructorCall) *goja.Object {
-		state, err := requestStateFromInput(vm, call.Argument(0), call.Argument(1))
+		b := s.host.Resources.Buffer()
+		defer b.Release()
+		state, err := requestStateFromInput(vm, call.Argument(0), call.Argument(1), b)
 		if err != nil {
-			panic(vm.NewTypeError("%s", err))
+			panic(hostError(vm, err))
 		}
-		return newRequestObject(vm, loop, runtime, state)
+		return s.newRequestObject(vm, state)
 	}
 	return vm.Set("Request", vm.ToValue(ctor))
 }
 
-func newRequestObject(vm *goja.Runtime, loop *eventloop.EventLoop, runtime *runtimeState, state *webRequestState) *goja.Object {
+func (s *instance) newRequestObject(vm *goja.Runtime, state *webRequestState) *goja.Object {
 	if state.signal == nil {
 		state.signal, state.abort = newAbortSignal(vm)
 	}
@@ -48,16 +50,24 @@ func newRequestObject(vm *goja.Runtime, loop *eventloop.EventLoop, runtime *runt
 	_ = obj.Set("ip", state.remoteIP)
 	_ = obj.Set("RemoteIP", state.remoteIP)
 	if state.incoming != nil {
-		_ = obj.DefineDataProperty("routePath", vm.ToValue(state.incoming.Header.Get("X-Pages-Route")), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE)
-		_ = obj.DefineDataProperty("mountPath", vm.ToValue(state.incoming.Header.Get("X-Pages-Mount")), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+		info := httpserver.RequestInfoFromRequest(state.incoming)
+		for _, field := range [...]struct{ name, value string }{
+			{"routePath", info.RoutePath},
+			{"mountPath", info.MountPath},
+			{"sitePath", info.SitePath},
+			{"domainType", info.DomainType},
+			{"requestId", info.RequestID},
+		} {
+			_ = obj.DefineDataProperty(field.name, vm.ToValue(field.value), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+		}
 	}
-	state.body.attach(vm, obj, state.headers, loop, runtime)
-	_ = obj.Set("clone", func() (*goja.Object, error) {
+	state.body.attach(vm, obj, state.headers, s)
+	_ = obj.Set("clone", func() *goja.Object {
 		cloned, err := cloneRequestState(state)
 		if err != nil {
-			return nil, err
+			panic(hostError(vm, err))
 		}
-		return newRequestObject(vm, loop, runtime, cloned), nil
+		return s.newRequestObject(vm, cloned)
 	})
 	return obj
 }
@@ -71,9 +81,9 @@ func cloneRequestState(current *webRequestState) (*webRequestState, error) {
 	return &cloned, nil
 }
 
-func requestStateFromInput(vm *goja.Runtime, input, init goja.Value) (*webRequestState, error) {
+func requestStateFromInput(vm *goja.Runtime, input, init goja.Value, b *script.Buffer) (*webRequestState, error) {
 	if isNilish(input) {
-		return nil, errors.New("request requires input")
+		return nil, invalidArgument("request requires input")
 	}
 	var state *webRequestState
 	if current, ok := hostState[webRequestState](vm, input, internalRequestKey); ok {
@@ -86,11 +96,11 @@ func requestStateFromInput(vm *goja.Runtime, input, init goja.Value) (*webReques
 		state = &webRequestState{url: input.String(), method: http.MethodGet, headers: make(http.Header)}
 	}
 	if state.url == "" {
-		return nil, errors.New("request url is required")
+		return nil, invalidArgument("request url is required")
 	}
 	initObj, ok := valueObject(vm, init)
 	if !ok {
-		return state, nil
+		return state, b.Grow(int64(len(state.body.data)))
 	}
 	if method, ok := objectString(initObj, "method"); ok {
 		state.method = strings.ToUpper(method)
@@ -98,26 +108,28 @@ func requestStateFromInput(vm *goja.Runtime, input, init goja.Value) (*webReques
 	if value, ok := objectValue(initObj, "headers"); ok {
 		state.headers = headersFromValue(vm, value)
 	}
-	if value, ok := objectValue(initObj, "body"); ok {
-		body, err := bodyBytesFromValue(vm, value)
-		if err != nil {
-			return nil, err
-		}
-		state.body = webBody{data: body}
-	}
 	if value, ok := objectValue(initObj, "signal"); ok {
 		abort, ok := hostState[abortSignalState](vm, value, internalAbortSignalKey)
 		if !ok {
-			return nil, errInvalidAbortSignal
+			return nil, invalidArgument("invalid abort signal")
 		}
 		state.signal = value.ToObject(vm)
 		state.abort = abort
 	}
 
+	if value, ok := objectValue(initObj, "body"); ok {
+		body, err := bodyBytesFromValue(vm, value, b, math.MaxInt64)
+		if err != nil {
+			return nil, err
+		}
+		state.body = webBody{data: body}
+	} else if err := b.Grow(int64(len(state.body.data))); err != nil {
+		return nil, err
+	}
 	return state, nil
 }
 
-func newIncomingRequestObject(vm *goja.Runtime, loop *eventloop.EventLoop, runtime *runtimeState, scope *requestScope) *goja.Object {
+func (s *instance) newIncomingRequestObject(vm *goja.Runtime, scope *executionScope) *goja.Object {
 	req := scope.req
 	info := httpserver.RequestInfoFromRequest(req)
 	url := *req.URL
@@ -129,9 +141,11 @@ func newIncomingRequestObject(vm *goja.Runtime, loop *eventloop.EventLoop, runti
 	if req.Body != nil && req.Body != http.NoBody {
 		scope.closers.AddCloser(req.Body.Close)
 		body.stream = req.Body
+		body.incoming = true
+		body.length = req.ContentLength
 	}
 	context.AfterFunc(scope.Context, signalState.abort)
-	return newRequestObject(vm, loop, runtime, &webRequestState{
+	return s.newRequestObject(vm, &webRequestState{
 		incoming: req,
 		method:   req.Method,
 		url:      url.String(),

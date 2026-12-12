@@ -6,8 +6,8 @@ import (
 	"sync"
 
 	"github.com/dop251/goja"
-	"github.com/dop251/goja_nodejs/eventloop"
 	"github.com/spf13/afero"
+	"gopkg.d7z.net/gitea-pages/internal/script"
 )
 
 const (
@@ -15,33 +15,23 @@ const (
 	maxStreamChunkSize     = 1 << 20
 )
 
-type readableStreamState struct {
-	mu      sync.Mutex
-	open    func() (io.ReadCloser, error)
-	reader  io.ReadCloser
-	closed  bool
-	eof     bool
-	reading bool
+// A stream has one lazy opener or an already open body. Reads and writes
+// share admission, cancellation and ownership of the underlying handle.
+type byteStream[T io.Closer] struct {
+	mu                sync.Mutex
+	cleanup           streamCleanup
+	open              func() (T, error)
+	handle            T
+	closed, busy, eof bool
 }
 
-type writableStreamState struct {
-	mu      sync.Mutex
-	open    func() (io.WriteCloser, error)
-	writer  io.WriteCloser
-	closed  bool
-	writing bool
-}
-
-func fileReadStream(vm *goja.Runtime, loop *eventloop.EventLoop, runtime *runtimeState, closers *closerGroup, files afero.Fs, name string, options goja.Value) (*goja.Object, error) {
-	var offset int64
-	if !isNilish(options) {
-		obj, ok := valueObject(vm, options)
-		if !ok {
-			return nil, errors.New("invalid read options")
-		}
-		offset, _ = objectInt64(obj, "offset")
+func (s *instance) fileReadStream(vm *goja.Runtime, files afero.Fs, name string, options goja.Value) *goja.Object {
+	opts, err := optionsObject(options)
+	if err != nil {
+		panic(hostError(vm, err))
 	}
-	stream := &readableStreamState{open: func() (io.ReadCloser, error) {
+	offset, _ := objectInt64(opts, "offset")
+	stream := &byteStream[io.ReadCloser]{open: func() (io.ReadCloser, error) {
 		reader, err := files.Open(name)
 		if err != nil {
 			return nil, err
@@ -54,24 +44,37 @@ func fileReadStream(vm *goja.Runtime, loop *eventloop.EventLoop, runtime *runtim
 		}
 		return reader, nil
 	}}
-	closers.AddCloser(stream.close)
-	return newReadableStreamObject(vm, loop, runtime, stream), nil
+	s.currentScope(vm).closers.register(stream.close, &stream.cleanup)
+	return s.newReadableStreamObject(vm, stream)
 }
 
-func newReadableStreamObject(vm *goja.Runtime, loop *eventloop.EventLoop, runtime *runtimeState, state *readableStreamState) *goja.Object {
+func (s *instance) newReadableStreamObject(vm *goja.Runtime, state *byteStream[io.ReadCloser]) *goja.Object {
 	obj := vm.NewObject()
-	_ = obj.Set("read", func(options ...goja.Value) *goja.Promise {
-		size := defaultStreamChunkSize
-		if len(options) > 0 {
-			size = streamReadSize(vm, options[0])
+	_ = obj.Set("read", func(options goja.Value) *goja.Promise {
+		opts, err := optionsObject(options)
+		if err != nil {
+			return rejectedPromise(vm, err)
+		}
+		size, _ := objectInt64(opts, "size")
+		if size <= 0 {
+			size = defaultStreamChunkSize
 		}
 		type readResult struct {
 			value []byte
 			done  bool
 		}
-		return asyncValuePromise(vm, loop, runtime, func() (readResult, error) {
-			value, done, err := state.read(size)
-			return readResult{value: value, done: done}, err
+		size = min(size, maxStreamChunkSize, s.host.Resources.Limits.MaxBufferBytes)
+		budget := s.host.Resources.Buffer()
+		if err := budget.Grow(size); err != nil {
+			return rejectedPromise(vm, err)
+		}
+		return asyncValuePromise(vm, s, budget, func() (readResult, error) {
+			buf := make([]byte, size)
+			n, err := state.transfer(buf, io.ReadCloser.Read)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return readResult{}, err
+			}
+			return readResult{value: buf[:n], done: err != nil && n == 0}, nil
 		}, func(vm *goja.Runtime, result readResult) (goja.Value, error) {
 			payload := map[string]any{"done": result.done}
 			if !result.done {
@@ -87,18 +90,26 @@ func newReadableStreamObject(vm *goja.Runtime, loop *eventloop.EventLoop, runtim
 	return obj
 }
 
-func newWritableStreamObject(vm *goja.Runtime, loop *eventloop.EventLoop, runtime *runtimeState, state *writableStreamState) *goja.Object {
+func (s *instance) newWritableStreamObject(vm *goja.Runtime, state *byteStream[io.WriteCloser]) *goja.Object {
 	obj := vm.NewObject()
 	_ = obj.Set("write", func(chunk goja.Value) *goja.Promise {
-		data, err := bodyBytesFromValue(vm, chunk)
+		if !s.active.Load() {
+			return rejectedPromise(vm, script.ErrStopped)
+		}
+		b := s.host.Resources.Buffer()
+		data, err := bodyBytesFromValue(vm, chunk, b, s.host.Resources.Limits.MaxBufferBytes)
 		if err != nil {
 			return rejectedPromise(vm, err)
 		}
-		return asyncVoidPromise(vm, loop, runtime, func() error {
-			return state.write(data)
+		return asyncVoidPromise(vm, s, b, func() error {
+			_, err := state.transfer(data, writeChunk)
+			return err
 		})
 	})
 	_ = obj.Set("flush", func() *goja.Promise {
+		if state.isClosed() {
+			return rejectedPromise(vm, script.ErrStopped)
+		}
 		return resolvedPromise(vm, goja.Undefined())
 	})
 	closeStream := func() *goja.Promise { return syncVoidPromise(vm, state.close) }
@@ -108,153 +119,81 @@ func newWritableStreamObject(vm *goja.Runtime, loop *eventloop.EventLoop, runtim
 	return obj
 }
 
-func streamReadSize(vm *goja.Runtime, value goja.Value) int {
-	if isNilish(value) {
-		return defaultStreamChunkSize
+func writeChunk(w io.WriteCloser, data []byte) (int, error) {
+	n, err := w.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
 	}
-	obj, ok := valueObject(vm, value)
-	if !ok {
-		return defaultStreamChunkSize
-	}
-	size, ok := objectInt64(obj, "size")
-	if !ok || size <= 0 {
-		return defaultStreamChunkSize
-	}
-	if size > maxStreamChunkSize {
-		return maxStreamChunkSize
-	}
-	return int(size)
+	return n, err
 }
 
-func (s *readableStreamState) read(size int) ([]byte, bool, error) {
+func (s *byteStream[T]) transfer(data []byte, do func(T, []byte) (int, error)) (int, error) {
 	s.mu.Lock()
-	if s.eof {
+	switch {
+	case s.eof:
 		s.mu.Unlock()
-		return nil, true, nil
-	}
-	if s.closed {
+		return 0, io.EOF
+	case s.closed:
 		s.mu.Unlock()
-		return nil, false, errors.New("stream is closed")
-	}
-	if s.reading {
+		return 0, script.ErrStopped
+	case s.busy:
 		s.mu.Unlock()
-		return nil, false, errors.New("concurrent read is not allowed")
+		return 0, invalidArgument("concurrent stream operation")
 	}
-	if s.reader == nil {
-		reader, err := s.open()
+	if s.open != nil {
+		handle, err := script.RunOperation(s.open)
 		if err != nil {
-			s.closed = true
+			_ = s.closeLocked()
 			s.mu.Unlock()
-			return nil, false, err
+			return 0, err
 		}
-		s.reader = reader
+		s.handle, s.open = handle, nil
 	}
-	reader := s.reader
-	s.reading = true
+	handle := s.handle
+	s.busy = true
 	s.mu.Unlock()
 
-	buf := make([]byte, size)
-	n, err := reader.Read(buf)
-
+	// Let Close interrupt blocked I/O. Convert backend panics here so the
+	// same cleanup runs for every failed transfer.
+	n, err := script.RunOperation(func() (int, error) { return do(handle, data) })
 	s.mu.Lock()
-	s.reading = false
-	if errors.Is(err, io.EOF) {
-		s.eof = true
-		closeErr := s.closeReaderLocked()
-		s.mu.Unlock()
-		return buf[:n], n == 0, closeErr
-	}
+	defer s.mu.Unlock()
+	s.busy = false
 	if err != nil {
-		s.closed = true
-		_ = s.closeReaderLocked()
-		s.mu.Unlock()
-		return nil, false, err
-	}
-	s.mu.Unlock()
-	return buf[:n], false, nil
-}
-
-func (s *readableStreamState) close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil
-	}
-	s.closed = true
-	return s.closeReaderLocked()
-}
-
-func (s *readableStreamState) isClosed() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.closed || s.eof
-}
-
-func (s *readableStreamState) closeReaderLocked() error {
-	if s.reader == nil {
-		return nil
-	}
-	reader := s.reader
-	s.reader = nil
-	return reader.Close()
-}
-
-func (s *writableStreamState) write(data []byte) error {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return errors.New("stream is closed")
-	}
-	if s.writing {
-		s.mu.Unlock()
-		return errors.New("concurrent write is not allowed")
-	}
-	if s.writer == nil {
-		writer, err := s.open()
-		if err != nil {
-			s.closed = true
-			s.mu.Unlock()
-			return err
+		s.eof = errors.Is(err, io.EOF)
+		if closeErr := s.closeLocked(); s.eof && closeErr != nil {
+			return 0, closeErr
 		}
-		s.writer = writer
 	}
-	writer := s.writer
-	s.writing = true
-	s.mu.Unlock()
-
-	_, err := writer.Write(data)
-
-	s.mu.Lock()
-	s.writing = false
-	if err != nil {
-		s.closed = true
-		_ = s.closeWriterLocked()
-	}
-	s.mu.Unlock()
-	return err
+	return n, err
 }
 
-func (s *writableStreamState) close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil
-	}
-	s.closed = true
-	return s.closeWriterLocked()
-}
-
-func (s *writableStreamState) isClosed() bool {
+func (s *byteStream[T]) isClosed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.closed
 }
 
-func (s *writableStreamState) closeWriterLocked() error {
-	if s.writer == nil {
+func (s *byteStream[T]) close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closeLocked()
+}
+
+func (s *byteStream[T]) closeLocked() error {
+	if s.closed {
 		return nil
 	}
-	writer := s.writer
-	s.writer = nil
-	return writer.Close()
+	s.closed = true
+	s.cleanup.detach()
+	if s.open != nil {
+		s.open = nil
+		return nil
+	}
+	handle := s.handle
+	var zero T
+	s.handle = zero
+	// Explicit close and scope cleanup both run outside the async worker.
+	_, err := script.RunOperation(func() (struct{}, error) { return struct{}{}, handle.Close() })
+	return err
 }

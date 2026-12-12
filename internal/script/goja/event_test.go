@@ -3,9 +3,12 @@ package goja
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"gopkg.d7z.net/gitea-pages/internal/script"
 	"gopkg.d7z.net/middleware/subscribe"
 )
 
@@ -35,21 +38,22 @@ func (sub *testEventSubscription) Close() error                   { close(sub.ev
 
 func TestEventStreamResubscribesAfterSubscriptionError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	runtime := &runtimeState{}
-	defer runtime.tasks.Wait()
 	defer cancel()
 	subscriber := testEventSubscriber{opened: make(chan *testEventSubscription, 1)}
-	var events eventSubscriptions
-	stream, err := events.stream(ctx, runtime, subscriber, "topic")
-	if err != nil {
-		t.Fatal(err)
+	s := startTestService(t, script.Host{Event: subscriber}, `serve(async () => http.text(await event.load("topic")))`)
+	w := httptest.NewRecorder()
+	request := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.ServeHTTP(w, request)
+	}()
+	select {
+	case first := <-subscriber.opened:
+		first.errors <- errors.New("temporary")
+	case <-ctx.Done():
+		t.Fatal("subscription was not created")
 	}
-	waiter := make(chan eventResult, 1)
-	stream.mu.Lock()
-	stream.waiters = append(stream.waiters, waiter)
-	stream.mu.Unlock()
-	first := <-subscriber.opened
-	first.errors <- errors.New("temporary")
 	select {
 	case next := <-subscriber.opened:
 		next.events <- subscribe.Event{Value: "ok"}
@@ -57,9 +61,9 @@ func TestEventStreamResubscribesAfterSubscriptionError(t *testing.T) {
 		t.Fatal("subscription was not renewed")
 	}
 	select {
-	case result := <-waiter:
-		if result.err != nil || result.value != "ok" {
-			t.Fatalf("resubscribed event: %+v", result)
+	case <-done:
+		if w.Code != http.StatusOK || w.Body.String() != "ok" {
+			t.Fatalf("resubscribed event: %d %q", w.Code, w.Body.String())
 		}
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for resubscribed event")
